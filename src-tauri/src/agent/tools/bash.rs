@@ -349,6 +349,10 @@ impl AgentTool for BashTool {
         Some(super::CommandHost::Remote)
     }
 
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::Command)
+    }
+
     fn description(&self) -> &str {
         "Execute a shell command on the remote server via the user's login shell \
          (usually bash). Returns combined stdout+stderr. Long output is truncated. \
@@ -435,13 +439,16 @@ impl AgentTool for BashTool {
                     "多机执行需要任务上下文（缺少 task_id）",
                 ));
             }
-            let resolved = crate::multi_host::resolve_target(
+            let resolved = crate::multi_host::resolve_target_checked(
                 &ctx.app_handle,
                 &host,
                 &task_id,
                 &ctx.session_id,
+                |id, current| ctx.check_task_target(id, current),
             )
             .await?;
+            // 审批期间可能重命名或重新连接；不能让带当前机目录的命令换机执行。
+            ctx.verify_task_target(&resolved).await?;
             let target_label = resolved.host_label.clone();
             if resolved.session_id == ctx.session_id {
                 // 目标就是当前会话：无需 fork，直接执行（host_label 附到结果）。

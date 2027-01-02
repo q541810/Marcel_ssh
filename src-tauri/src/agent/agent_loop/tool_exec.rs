@@ -17,7 +17,7 @@ use crate::agent::hooks::tool_registry::ToolSchedule;
 use crate::agent::plan_handler::{handle_plan_tool_output, PlanToolOverride};
 use crate::agent::risk::Disposition;
 use crate::agent::tool_dispatcher::{
-    ApprovalPrefetch, ApprovalSlot, DispatchResult, ToolDispatcher,
+    ApprovalPrefetch, ApprovalSlot, DispatchResult, PreparedCall, ToolDispatcher,
 };
 use crate::agent::tools::{CommandHost, ToolContext, ToolRegistry};
 use crate::config::settings::AgentModeSettings;
@@ -66,14 +66,15 @@ struct RoundEnv<'a> {
     agent_settings: &'a std::sync::Arc<AgentModeSettings>,
     schedule: &'a ToolSchedule,
     // 按原始位置配对，不能凭模型提供的 id 在不同操作之间复用决策。
-    changes: BTreeMap<usize, Result<ToolChange, String>>,
+    prepared: BTreeMap<usize, Result<PreparedCall, String>>,
+    task_context: Option<crate::plugins::TaskContextSnapshot>,
 }
 
 /// 先确定真实目标，再决定并发批次和预取哪些命令。候选调用沿用原 id。
 /// 模型原始消息和回程票都不改，无改写时也不复制整轮参数。
 async fn prepare_calls<'a>(env: &mut RoundEnv<'_>, calls: &'a [ToolCall]) -> Cow<'a, [ToolCall]> {
     let mut planned = Cow::Borrowed(calls);
-    if !env.dispatcher.hooks.plans_tools() {
+    if !env.dispatcher.hooks.plans_tools() && env.task_context.is_none() {
         return planned;
     }
     for (index, _) in env.schedule.positions(calls.len()) {
@@ -83,16 +84,18 @@ async fn prepare_calls<'a>(env: &mut RoundEnv<'_>, calls: &'a [ToolCall]) -> Cow
         {
             break;
         }
-        let ctx = build_tool_ctx(env, original).await;
-        let change = match env.dispatcher.propose_tool_change(original, &ctx).await {
-            Ok(None) => continue,
-            Ok(Some((call, reason))) => Ok(ToolChange {
-                original: std::mem::replace(&mut planned.to_mut()[index], call),
-                reason,
-            }),
-            Err(reason) => Err(reason),
-        };
-        env.changes.insert(index, change);
+        let mut ctx = build_tool_ctx(env, original).await;
+        let prepared = env
+            .dispatcher
+            .prepare_call(original, &mut ctx)
+            .await
+            .map(|(call, plan)| {
+                if let Some(call) = call {
+                    planned.to_mut()[index] = call;
+                }
+                plan
+            });
+        env.prepared.insert(index, prepared);
     }
     planned
 }
@@ -172,7 +175,18 @@ pub(super) async fn execute_tool_batches(
         local_side,
         agent_settings: agent_settings_snapshot,
         schedule,
-        changes: BTreeMap::new(),
+        prepared: BTreeMap::new(),
+        task_context: if local_side {
+            None
+        } else {
+            state
+                .agent_tasks
+                .read()
+                .get(task_id)
+                .and_then(|task| task.extensions.as_ref())
+                .and_then(|extensions| extensions.task_context())
+                .cloned()
+        },
     };
     let planned = prepare_calls(&mut env, tool_calls).await;
     let tool_calls = planned.as_ref();
@@ -346,21 +360,15 @@ async fn prefetch_approvals(
             let Ok(_permit) = sem.acquire().await else {
                 return;
             };
-            if is_task_cancelled(env.state, env.task_id)
-                || matches!(env.changes.get(&index), Some(Err(_)))
-            {
+            if is_task_cancelled(env.state, env.task_id) {
                 return;
             }
-            let ctx = build_tool_ctx(env, tc).await;
+            let Ok(plan) = env.prepared.get(&index).map(Result::as_ref).transpose() else {
+                return;
+            };
+            let mut ctx = build_tool_ctx(env, tc).await;
             env.dispatcher
-                .prefetch_approval(
-                    tc,
-                    &ctx,
-                    env.event_name,
-                    history,
-                    slot,
-                    env.changes.contains_key(&index),
-                )
+                .prefetch_approval(tc, &mut ctx, env.event_name, history, slot, plan)
                 .await;
         }
     });
@@ -472,7 +480,9 @@ async fn build_tool_ctx(env: &RoundEnv<'_>, tc: &ToolCall) -> ToolContext {
         ctx.with_command_exec(env.state.local_command_exec.clone())
             .with_local_side(true)
     } else {
-        ctx.with_command_exec(env.state.command_exec.clone())
+        let mut ctx = ctx.with_command_exec(env.state.command_exec.clone());
+        ctx.task_context = env.task_context.clone();
+        ctx
     }
 }
 
@@ -538,8 +548,9 @@ async fn execute_single_tool(
 
     // 在拿到并发许可后、真正派发前检查。已经在执行或等待审批的调用照常返回，
     // 尚未开始的调用给出明确结果，不能让 user 行割开工具调用和结果。
-    let plan = env.changes.get(&index);
-    let change = plan.and_then(|p| p.as_ref().ok());
+    let plan = env.prepared.get(&index).map(Result::as_ref).transpose();
+    let prepared = plan.as_ref().ok().copied().flatten();
+    let change = prepared.and_then(|p| p.change.as_ref());
     let mut exec = if crate::agent::interjection::reserve(state, task_id) {
         DispatchResult {
             executed: false,
@@ -553,11 +564,11 @@ async fn execute_single_tool(
             image_paths: None,
             disposition: Disposition::Allow,
         }
-    } else if let Some(Err(reason)) = plan {
-        DispatchResult::blocked("插件改写未通过", reason, Disposition::Deny)
+    } else if let Err(reason) = plan {
+        DispatchResult::blocked("工具准备未通过", reason, Disposition::Deny)
     } else {
         dispatcher
-            .dispatch(tc, &mut tool_ctx, event_name, messages, prefetch, change)
+            .dispatch(tc, &mut tool_ctx, event_name, messages, prefetch, prepared)
             .await
     };
 
@@ -679,6 +690,7 @@ async fn finish_tool_output(
     }
     let hooks = &env.dispatcher.hooks;
     let mut processed = None;
+    let mut projection_source = None;
     if exec.executed
         && exec.success
         && !exec.blocked
@@ -700,9 +712,13 @@ async fn finish_tool_output(
             let result = tokio::select! {
                 biased;
                 () = crate::agent::tools::task_cancelled(ctx) => return None,
-                result = Box::pin(hooks.guard_controls(work)) => result.and_then(|value| value),
+                result = Box::pin(hooks.guard_controls(work)) => result,
             };
-            match result {
+            // 加工失败仍可保留原始投影；组合复核失败则不得向引擎交付任何结果。
+            if result.is_ok() {
+                projection_source = Some((tool, data));
+            }
+            match result.and_then(|value| value) {
                 Ok(value) => processed = value,
                 Err(reason) => exec
                     .summary
@@ -724,37 +740,40 @@ async fn finish_tool_output(
         }
     }
 
-    if !exec.executed || exec.was_aborted || !hooks.annotates_tools() {
-        return processed;
-    }
-    let note = hooks.annotate_tool(&tc.name, exec.success, exec.blocked, exec.was_timeout);
-    let note = tokio::select! {
-        biased;
-        () = crate::agent::tools::task_cancelled(ctx) => return None,
-        result = Box::pin(hooks.guard_controls(Box::pin(note))) => match result {
-            Ok(value) => value,
-            Err(reason) => {
-                // 等补充说明时组合发生变化，不再采用之前的加工结果。
-                processed = None;
-                Err(reason)
-            }
-        },
-    };
-    let note = note.unwrap_or_else(|reason| format!("[未采用插件补充说明：{reason}]"));
-    if !note.is_empty() {
-        let status = if exec.was_timeout {
-            "\n\n[宿主记录：工具执行超时]\n"
-        } else if exec.success {
-            "\n\n[宿主记录：工具执行成功]\n"
-        } else {
-            "\n\n[宿主记录：工具执行失败]\n"
+    if exec.executed && !exec.was_aborted && hooks.annotates_tools() {
+        let note = hooks.annotate_tool(&tc.name, exec.success, exec.blocked, exec.was_timeout);
+        let note = tokio::select! {
+            biased;
+            () = crate::agent::tools::task_cancelled(ctx) => return None,
+            result = Box::pin(hooks.guard_controls(Box::pin(note))) => match result {
+                Ok(value) => value,
+                Err(reason) => {
+                    processed = None;
+                    projection_source = None;
+                    Err(reason)
+                }
+            },
         };
-        exec.output.push_str(status);
-        exec.output.push_str(&note);
-        if let Some(output) = &mut processed {
-            output.text.push_str(status);
-            output.text.push_str(&note);
+        let note = note.unwrap_or_else(|reason| format!("[未采用插件补充说明：{reason}]"));
+        if !note.is_empty() {
+            let status = if exec.was_timeout {
+                "\n\n[宿主记录：工具执行超时]\n"
+            } else if exec.success {
+                "\n\n[宿主记录：工具执行成功]\n"
+            } else {
+                "\n\n[宿主记录：工具执行失败]\n"
+            };
+            exec.output.push_str(status);
+            exec.output.push_str(&note);
+            if let Some(output) = &mut processed {
+                output.text.push_str(status);
+                output.text.push_str(&note);
+            }
         }
+    }
+    // Processed::record 随后才会写入加工记录；这里的字段仍完全来自实际工具。
+    if let Some((tool, data)) = projection_source {
+        hooks.remember_engine_result(tc, tool.as_ref(), data);
     }
     processed
 }

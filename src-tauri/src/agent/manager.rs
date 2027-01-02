@@ -31,16 +31,16 @@ use crate::agent::task::{AgentMode, AgentStatus, AgentTask, AgentTaskPlan, TurnS
 use crate::agent::templates::TemplateManager;
 use crate::agent::tools::subagent::{resolve_subagent_candidates, SubagentModelCandidate};
 use crate::agent::tools::{mcp::register_mcp_tools, subagent, ToolRegistry};
-use crate::config::keychain::{self, SecretSlot};
-use crate::config::settings::{CommandApprovalEngine, ExperimentalSettings};
+use crate::config::settings::ExperimentalSettings;
 use crate::error::AppError;
-use crate::llm::jev::JevConfig;
-use crate::llm::manager::LlmManager;
 use crate::llm::provider::{LlmConfig, LlmMessage, LlmRole, ToolDefinition};
 use crate::llm::registry::LlmRegistry;
 use crate::mcp::manager::StartupTools;
 use crate::mcp::store::McpServerConfig;
 use crate::AppState;
+
+mod task_models;
+use task_models::TaskModels;
 
 /// 任务启动时，对"从没发现过工具"的 MCP 服务器最多等多久。已有缓存（成功或失败）
 /// 的服务器一律不等。
@@ -577,7 +577,7 @@ impl AgentManager {
                 &enabled_skills,
                 &enabled_mcp_servers,
                 &experimental_settings,
-                &llm_registry,
+                Some(&llm_registry),
                 vision,
                 extensions.as_ref(),
             )
@@ -626,169 +626,7 @@ impl AgentManager {
         // 不是留给后面再取）还保证墓碑不会陪着一路组装的失败路径长期残留。
         let cancel_requested_before_spawn = take_pending_cancel(&task_id);
 
-        // ── 1. 读取设置 ──
-        let (llm_registry, mut agent_settings) = {
-            let settings = self.state.settings.read().await;
-            (
-                settings.llm_registry.clone(),
-                settings.agent_mode_settings.clone(),
-            )
-        };
-        let (enabled_skills, enabled_mcp_servers, experimental_settings) =
-            self.resolve_tool_inputs().await;
-
-        // ── 2. 模型路由（主模型语义 = 会话级 → 全局最近使用 → 第一个） ──
-        // - 主任务：`spec.model_override` 为空时，先查本会话内存模型记忆；
-        //   无记忆 → 全局最近使用（resolve_default = last_used/首个）。
-        // - 子任务：`subagent`/`local_subagent` 工具默认传父任务 model_id
-        //   （继承会话模型）；用户配置了候选清单时，主 agent 可经工具的
-        //   model 参数传候选的 ModelEntry id 覆盖。两者皆空时走
-        //   resolve_default（最近使用/首个；会话记忆仅主任务查询）。
-        // registry 解析会兜底补读 keychain（渠道密钥），无需再手动预取。
-        let session_override = if spec.model_override.is_none() && spec.role == AgentRole::Main {
-            self.state
-                .session_models
-                .read()
-                .get(&spec.conversation_id)
-                .filter(|s| !s.is_empty())
-                .cloned()
-        } else {
-            None
-        };
-        let requested_model = spec
-            .model_override
-            .as_deref()
-            .or(session_override.as_deref());
-        let resolved = match requested_model {
-            Some(id_or_name) => llm_registry.resolve_override(id_or_name)?,
-            None => llm_registry.resolve_default()?,
-        };
-        // 模型级上下文窗口（>0）优先于全局设置；0 表示「用全局」。
-        let global_window = agent_settings.context_window;
-        if resolved.context_window > 0 {
-            agent_settings.context_window = resolved.context_window;
-        }
-
-        // ── 2.5 会话级思考强度（`reasoning_effort`，**仅主任务**）──
-        // 档位字符串（low/medium/high/max 等）由用户在会话内选择，按
-        // 「会话 × 模型」双维存于 `session_efforts`（内存）；任务启动时取
-        // **该会话当前生效模型**的记忆（实时生效语义：正在运行的任务不受
-        // 后续切换影响，只影响之后发起/继续的任务；切到别的模型用那个
-        // 模型自己的记忆，切回原模型原档位仍在）。
-        // - 主任务：查 (会话, 生效模型) 记忆。
-        // - 子任务：**不继承**父会话的档位（调研子 agent 只跟随自身模型默认），
-        //   但认自己这次派发显式请求的 `spec.reasoning_effort`——那是主 agent
-        //   按任务难度主动选的，语义与「继承父会话设置」不同。
-        // 两条路径都要求档位在**实际落地模型**的声明内，否则不注入（见
-        // `apply_reasoning_effort`）。
-        let mut llm_config = resolved.config.clone();
-        let requested_effort = if spec.role == AgentRole::Main {
-            self.state
-                .session_efforts
-                .read()
-                .get(&spec.conversation_id)
-                .and_then(|m| m.get(&resolved.model_id))
-                .filter(|s| !s.is_empty())
-                .cloned()
-        } else {
-            spec.reasoning_effort.clone()
-        };
-        if let Some(e) = requested_effort {
-            llm_config = apply_reasoning_effort(
-                llm_config,
-                &resolved.display_label,
-                &resolved.reasoning_efforts,
-                &e,
-            );
-            if let Some(v) = llm_config
-                .extra_body
-                .as_ref()
-                .and_then(|b| b.get("reasoning_effort"))
-                .and_then(|v| v.as_str())
-            {
-                log::info!(
-                    "Agent task {} 会话 {} 模型 {} 思考强度: {}",
-                    spec.task_id,
-                    spec.conversation_id,
-                    resolved.model_id,
-                    v
-                );
-            }
-        }
-        let llm_manager =
-            LlmManager::new(llm_config)?.with_agent(crate::llm::provider::AgentStream {
-                conversation_id: spec.conversation_id.clone(),
-                channel_id: resolved.channel_id.clone(),
-                subtask: spec.role.is_subtask(),
-                options: resolved.responses_ws,
-            });
-        log::info!(
-            "Agent task {} 使用模型: {} ({:?})",
-            spec.task_id,
-            resolved.display_label,
-            spec.mode
-        );
-
-        // ── 3. 命令审核模型：显式审核槽位 > 本任务主模型（会话/最近使用）。
-        //    旧实现 `resolve_slot("")` 会把空槽位解析成"全局默认模型"——与
-        //    主任务模型可能不同（会话内选了 A、审核却走全局 B）。现在空槽位
-        //    直接回落主模型 manager（tool_dispatcher 无独立配置时本就复用
-        //    主模型），只有显式选了审核模型才切换。
-        //    失败不炸任务：审核是辅助能力，回落主模型即可（与旧行为一致）。
-        let approval_cfg = if agent_settings.enable_model_command_approval
-            && !llm_registry.slots.model_approval_model_id.is_empty()
-        {
-            match llm_registry.resolve_model(&llm_registry.slots.model_approval_model_id) {
-                Ok(mut r) => {
-                    // 审批调用不带自由参数（extra_body 针对主对话模型调参）。
-                    r.config.extra_body = None;
-                    Some(r.config)
-                }
-                Err(e) => {
-                    log::warn!("命令审核专用模型解析失败，回落主模型: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // ── 3.5 Jev 审批引擎配置：只在「审批开启 + 引擎 = Jev」时读密钥链。
-        //    读不到 Key **不炸任务**，也不静默回退成会话模型——`None` 交给
-        //    `ToolDispatcher::build_jev_approver`，它照常构造审批者，
-        //    每次 bash 都返回一句明确的「去设置填 Key」错误。静默回退会让用户
-        //    以为自己受 Jev 保护，其实没有，比直接失败糟。
-        //    重试/超时参数取全局 `NetPolicy` **本身**（不是抄一份字段），
-        //    与 `build_resolved` 灌进 `LlmConfig` 的是同一份数据。
-        let jev_cfg = if agent_settings.enable_model_command_approval
-            && agent_settings.command_approval_engine == CommandApprovalEngine::Jev
-        {
-            match keychain::get(&SecretSlot::JevApiKey) {
-                Ok(Some(key)) if !key.trim().is_empty() => Some(
-                    JevConfig::new(
-                        key,
-                        agent_settings.jev_model_id.clone(),
-                        llm_registry.net_policy.clone(),
-                    )
-                    // 空 = 保持官方地址（`with_base_url` 的语义是「空即不动」，
-                    // 不是「空即清空」）。
-                    .with_base_url(&agent_settings.jev_base_url),
-                ),
-                Ok(_) => {
-                    log::warn!(
-                        "命令审批引擎为 Jev，但密钥链里没有 TypeSafe API Key——审批调用会明确报错"
-                    );
-                    None
-                }
-                Err(e) => {
-                    log::warn!("读取 TypeSafe API Key 失败: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let extensions = match spec.role.parent_task_id() {
+        let mut extensions = match spec.role.parent_task_id() {
             Some(id) => {
                 let parent = self
                     .state
@@ -812,30 +650,52 @@ impl AgentManager {
                 .await?
             }
         };
+        if let Some(ext) = extensions.as_mut() {
+            ext.bind_task_context(
+                app,
+                &spec.session_id,
+                &spec.conversation_id,
+                spec.role.parent_task_id().is_some(),
+                spec.role.is_local_side(),
+            )
+            .await?;
+        }
         let hooks = extensions
             .as_ref()
             .map(TaskExtensions::hooks)
             .unwrap_or_default();
-        let model_routing = extensions
-            .as_ref()
-            .and_then(TaskExtensions::model_routing)
-            .map(|service| {
-                // 主对话选择传的是模型 ID。原先的宽松解析可能匹配另一渠道同名模型
-                // 或退回首项，都不能当作用户已选择的来源。
-                let expected = requested_model.unwrap_or(&llm_registry.last_used_model_id);
-                if !expected.is_empty() && expected != resolved.model_id {
-                    return Err(AppError::Agent("当前模型已失效，请重新选择后发送".into()));
-                }
-                super::agent_loop::ModelRouting::new(
-                    service,
-                    &llm_registry,
-                    &resolved.model_id,
-                    global_window,
-                    resolved.credential_version,
-                    self.state.session_efforts.read().get(&spec.conversation_id),
-                )
-            })
-            .transpose()?;
+        // 作业通知不激活引擎，也不能借休眠快照改投模型。启动未成功时，
+        // jobWake 不确认通知、不消耗自动继续额度，用户仍可主动查询作业。
+        if spec.prompt_origin == PromptOrigin::JobNotice && hooks.independent_engine_selected() {
+            return Err(AppError::Agent(
+                "独立任务引擎不自动处理后台作业通知，通知仍保留".into(),
+            ));
+        }
+        // 是否独立执行只由本任务实际生效的引擎决定。必须在解析默认模型、
+        // 读取会话选择和任何密钥之前分流，不能把「模型不可用」当成切换条件。
+        let independent = hooks.independent_engine();
+        let (llm_registry, mut agent_settings) = {
+            let settings = self.state.settings.read().await;
+            (
+                (!independent).then(|| settings.llm_registry.clone()),
+                settings.agent_mode_settings.clone(),
+            )
+        };
+        let (enabled_skills, enabled_mcp_servers, experimental_settings) =
+            self.resolve_tool_inputs().await;
+        let TaskModels {
+            llm_manager,
+            model_id,
+            model_routing,
+            approval_cfg,
+            jev_cfg,
+        } = self.task_models(
+            &spec,
+            llm_registry.as_ref(),
+            &mut agent_settings,
+            extensions.as_ref(),
+        )?;
+        let vision = llm_manager.config().vision;
         let registry = self
             .build_registry(
                 &spec.role,
@@ -845,8 +705,8 @@ impl AgentManager {
                 &enabled_skills,
                 &enabled_mcp_servers,
                 &experimental_settings,
-                &llm_registry,
-                resolved.config.vision,
+                llm_registry.as_ref(),
+                vision,
                 extensions.as_ref(),
             )
             .await;
@@ -958,14 +818,14 @@ impl AgentManager {
                 created_at: chrono::Utc::now(),
                 parent_task_id: spec.role.parent_task_id().map(String::from),
                 // 本任务实际使用的模型 id：子 agent 派发时据此继承父模型
-                model_id: Some(resolved.model_id.clone()),
+                model_id,
                 // 回合锚点由 agent loop 开头 `begin_turn` 回填（那里才落库
                 // user 消息）；此处先置空。
                 turn_anchor_id: None,
                 parent_history_upto,
                 failure: None,
                 handed_back: false,
-                interjection: super::interjection::InterjectionSlot::new(resolved.config.vision),
+                interjection: super::interjection::InterjectionSlot::new(vision),
                 extensions: extensions.clone(),
             };
             let mut tasks = self.state.agent_tasks.write();
@@ -1150,7 +1010,7 @@ impl AgentManager {
         enabled_skills: &[crate::skills::store::Skill],
         enabled_mcp_servers: &[McpServerConfig],
         experimental_settings: &ExperimentalSettings,
-        llm_registry: &LlmRegistry,
+        llm_registry: Option<&LlmRegistry>,
         vision: bool,
         extensions: Option<&TaskExtensions>,
     ) -> Arc<ToolRegistry> {
@@ -1159,8 +1019,15 @@ impl AgentManager {
             mode,
             enabled_skills,
             experimental_settings,
-            &resolve_subagent_candidates(llm_registry),
+            &llm_registry
+                .map(resolve_subagent_candidates)
+                .unwrap_or_default(),
         );
+        // 子任务没有独立引擎。缺少父模型时委派会退回全局模型，不能提供该入口。
+        if llm_registry.is_none() {
+            registry.remove("subagent");
+            registry.remove("local_subagent");
+        }
         // 子 agent 只携带核心工具，不连接 MCP 服务器。
         // 「子 agent 没有 subagent / plan 三件套」这一条不在本处删减：
         // 它由工具声明表的 `ToolRoles::MainOnly` 表达，见
@@ -1341,7 +1208,7 @@ fn inject_subagent_model_choices(
     }
 }
 
-fn build_definitions(registry: &Arc<ToolRegistry>, mode: &AgentMode) -> Vec<ToolDefinition> {
+pub(super) fn build_definitions(registry: &ToolRegistry, mode: &AgentMode) -> Vec<ToolDefinition> {
     match mode {
         AgentMode::Plan | AgentMode::Agent | AgentMode::Auto => registry
             .definitions()

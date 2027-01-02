@@ -54,6 +54,7 @@ impl ToolDispatcher {
         let source = source.clone();
         let mut ctx = ctx.clone();
         ctx.invoke_tool = None;
+        ctx.task_target = None;
         ctx.dispatch_approved = false;
         ctx.event_name = None;
         ctx.tool_call_id = None;
@@ -94,6 +95,26 @@ impl ToolDispatcher {
             name: custom.map_or_else(|| name.to_owned(), |(id, tool)| plugin_tool_name(id, tool)),
             arguments,
         };
+        ctx.verify_task_context().await.map_err(|_| unavailable())?;
+        // 嵌套查询只能调用原查询或明确可分享的插件工具；不能把目录注入第三方工具。
+        // 审批、路径规则与实际读取必须看到同一份解析后的参数。
+        let mut nested = ctx.clone();
+        let mut call = call;
+        if custom.is_none() {
+            if let Some(directory) = ctx.task_context.as_ref().and_then(|s| s.directory()) {
+                let original = self.registry.get(name).and_then(|t| t.original_query());
+                if let Some(input) = original.and_then(|t| t.task_directory_input()) {
+                    if let Some((effective, target)) =
+                        super::task_directory::apply_directory(&call, input, directory)
+                            .map_err(|_| invalid())?
+                    {
+                        call = effective;
+                        nested.task_target = Some(Arc::new(target));
+                    }
+                }
+            }
+        }
+        let ctx = &nested;
         let facts = self.resolve_call(&call, ctx).map_err(|_| unavailable())?;
         let tool = facts.tool.as_ref();
         if facts
@@ -209,6 +230,10 @@ struct Query<'a> {
 impl Query<'_> {
     /// 权限、来源与工具指向在同一个任务里也可能失效。只接受旧修订，不重新查找实现。
     async fn verify(&self) -> Result<()> {
+        self.ctx
+            .verify_task_context()
+            .await
+            .map_err(|_| unavailable())?;
         let dispatcher = self.dispatcher;
         if !dispatcher
             .state

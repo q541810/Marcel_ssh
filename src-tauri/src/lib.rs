@@ -1199,6 +1199,7 @@ pub fn run() {
             commands::plugins::plugin_ui_release,
             commands::plugin_host::plugin_agent_host_operation,
             commands::plugin_host::plugin_agent_host_target,
+            commands::plugin_task_context::plugin_task_context,
             commands::plugin_terminal::plugin_terminal_prepare,
             commands::plugin_terminal::plugin_terminal_execute,
             commands::plugin_remote::plugin_files_prepare,

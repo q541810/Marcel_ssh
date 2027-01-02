@@ -31,6 +31,10 @@ impl AgentTool for ViewImageTool {
         "view_image"
     }
 
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::SftpFile)
+    }
+
     fn description(&self) -> &str {
         "View a PNG, JPEG, WebP or GIF on the remote server via SFTP. A resized snapshot \
          (first frame for animations) is sent to the current model provider and kept with \

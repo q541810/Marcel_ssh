@@ -71,6 +71,17 @@ pub async fn resolve_target(
     task_id: &str,
     current_session_id: &str,
 ) -> Result<ResolvedTarget, AppError> {
+    resolve_target_checked(app, host, task_id, current_session_id, |_, _| Ok(())).await
+}
+
+/// 检查的是随后实际借用或建连的同一份连接配置，不能先按名字预查、再按名字选机。
+pub(crate) async fn resolve_target_checked(
+    app: &tauri::AppHandle,
+    host: &str,
+    task_id: &str,
+    current_session_id: &str,
+    check: impl FnOnce(&str, bool) -> Result<(), AppError>,
+) -> Result<ResolvedTarget, AppError> {
     let state = app.state::<AppState>();
     let state: AppState = state.inner().clone();
 
@@ -91,9 +102,10 @@ pub async fn resolve_target(
     let conn = resolve_connection(&state, host, current_conn_id.as_deref()).await?;
 
     // ── 1.5 host 命中当前会话所在机器 → 直接用当前会话（无需换机/拉起） ──
-    if Some(&conn.id) == current_conn_id.as_ref()
-        && state.ssh_manager.is_connected(current_session_id).await
-    {
+    let use_current = Some(&conn.id) == current_conn_id.as_ref()
+        && state.ssh_manager.is_connected(current_session_id).await;
+    check(&conn.id, use_current)?;
+    if use_current {
         return Ok(ResolvedTarget {
             session_id: current_session_id.to_string(),
             config_id: conn.id.clone(),

@@ -1,7 +1,6 @@
 use serde::Serialize;
 
 use crate::agent::approval::ApprovalManager;
-use crate::agent::hooks::tool::ToolChange;
 use crate::agent::jev_approval::JevApprover;
 use crate::agent::model_approval::{
     ApprovalJudgement, CommandApprover, ModelApprovalDecision, ModelApprover,
@@ -10,7 +9,7 @@ use crate::agent::risk::{split_command_chain, Disposition, RiskAssessor, RuleHit
 use crate::agent::task::AgentMode;
 use crate::agent::tools::sftp_probe::remote_file_exists;
 use crate::agent::tools::{
-    AgentTool, PathWrite, ToolContext, ToolOutput, ToolRegistry, ToolSemantics,
+    AgentTool, PathWrite, TaskTarget, ToolContext, ToolOutput, ToolRegistry, ToolSemantics,
 };
 use crate::config::settings::{AgentModeSettings, CommandApprovalEngine, CommandListMode};
 use crate::emit_event;
@@ -23,6 +22,17 @@ use crate::AppState;
 
 #[path = "nested_queries.rs"]
 mod nested_queries;
+mod task_directory;
+pub(super) use task_directory::PreparedCall;
+
+/// 流程确认只投影参数；实际派发仍从原提案准备，不能把审批预览当作执行凭证。
+pub(super) fn workflow_arguments(
+    call: &ToolCall,
+    input: crate::agent::tools::TaskDirectoryInput,
+    directory: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    Ok(task_directory::apply_directory(call, input, directory)?.map(|(call, _)| call.arguments))
+}
 
 /// 事件同步序列化，直接借用随后还要交给对话的参数、正文和附件。
 #[derive(Serialize)]
@@ -296,7 +306,7 @@ pub(crate) struct ToolDispatcher {
     /// risk assessment and before the human-approval trigger.
     approver: Option<std::sync::Arc<dyn CommandApprover>>,
     /// 本任务内已观察过的路径（`read_file` / `write_file` / `edit_file` 成功
-    /// 后按 `normalize_path` 归一化记账）。`edit_file` 的目标必须已读取，
+    /// 后按实际目标记账，任务目录保留 `..`）。`edit_file` 的目标必须已读取，
     /// `write_file` 覆盖已存在文件也必须已读取，否则工具直接失败并提示先读取。
     read_files: parking_lot::RwLock<std::collections::HashSet<String>>,
 }
@@ -474,18 +484,19 @@ impl ToolDispatcher {
 
     /// 原始调用先过同一个入口。未知、越权、直接拒绝或参数无效的调用不交给
     /// 改写器，保留原有错误。已单独确认的工作流动作不能被另一插件二次改写。
-    pub(super) async fn propose_tool_change(
+    async fn propose_tool_change(
         &self,
         tc: &ToolCall,
+        effective: &ToolCall,
         ctx: &ToolContext,
     ) -> Result<Option<(ToolCall, String)>, String> {
-        if self.hooks.is_workflow_call(tc) {
+        if !self.hooks.plans_tools() || self.hooks.is_workflow_call(tc) {
             return Ok(None);
         }
-        let Ok(facts) = self.resolve_call(tc, ctx) else {
+        let Ok(facts) = self.resolve_call(effective, ctx) else {
             return Ok(None);
         };
-        if facts.tool.validate_arguments(&tc.arguments).is_err() {
+        if facts.tool.validate_arguments(&effective.arguments).is_err() {
             return Ok(None);
         }
         let propose = self
@@ -509,15 +520,9 @@ impl ToolDispatcher {
         event_name: &str,
         recent_messages: &[LlmMessage],
         prefetch: Option<&ApprovalPrefetch>,
-        change: Option<&ToolChange>,
+        prepared: Option<&PreparedCall>,
     ) -> DispatchResult {
-        // 前序工具和审批可能已等待很久。即使最终目标合法，也不能借改写
-        // 绕过模型原始命令现在命中的「直接拒绝」。
-        if let Some(change) = change {
-            if let Err(blocked) = self.resolve_call(&change.original, ctx) {
-                return blocked;
-            }
-        }
+        let change = prepared.and_then(|p| p.change.as_ref());
         let CallFacts {
             tool,
             semantics,
@@ -526,7 +531,7 @@ impl ToolDispatcher {
             path_write,
             plan,
             auto_force_approval,
-        } = match self.resolve_call(tc, ctx) {
+        } = match self.resolve_prepared(tc, ctx, prepared).await {
             Ok(facts) => facts,
             Err(early) => return early,
         };
@@ -632,14 +637,27 @@ impl ToolDispatcher {
             Err(blocked) => return blocked,
         };
 
-        // beforeTool 只收到已通过审批的最终调用，不能二次改写。
+        // 写前探测或审批可长时间等待。失效时不再把最终操作交给 beforeTool。
         if self.hooks.checks_tools() {
+            if let Err(blocked) = task_directory::verify_context(ctx).await {
+                return blocked;
+            }
+            let source = match self
+                .hooks
+                .workflow_hook_input(tc, tool.task_directory_input(), ctx)
+            {
+                Ok(source) => source,
+                Err(reason) => {
+                    return DispatchResult::blocked("流程确认已失效", reason, Disposition::Deny);
+                }
+            };
+            let hook_call = source.as_ref().unwrap_or(tc);
             tokio::select! {
                 biased;
                 () = crate::agent::tools::task_cancelled(ctx) => {
                     return DispatchResult::cancelled_before_start(effective_disposition);
                 }
-                decision = self.hooks.check_approved_tool(&self.registry, tc, change) => {
+                decision = self.hooks.check_approved_tool(&self.registry, hook_call, change) => {
                     if let Err(reason) = decision {
                         return DispatchResult::blocked("插件已拦截", reason, effective_disposition);
                     }
@@ -659,6 +677,11 @@ impl ToolDispatcher {
             }
         }
 
+        // 写前探测、审批或插件检查之后，实际调用前再次复核授权。
+        if let Err(blocked) = task_directory::verify_context(ctx).await {
+            return blocked;
+        }
+
         // 人审放行、模型现判和预取命中都经过这道检查。停止先拿到任务锁时，
         // 不允许把已停止的任务切回执行态，更不能再调用工具。
         if !set_task_status(
@@ -672,9 +695,11 @@ impl ToolDispatcher {
         let out = if self.hooks.manages_query(tool.as_ref()) {
             // 只有明确标记的只读查询进入可中断分支，命令、写入、收费服务无此路径。
             let ctx = &*ctx;
-            let query = self
-                .hooks
-                .run_query(&tc.name, || tool.execute(tc.arguments.clone(), ctx));
+            let query = self.hooks.run_query(&tc.name, || async {
+                // 查询策略可能在等待后重试；一次批准不代表目录仍有效。
+                ctx.verify_task_context().await?;
+                tool.execute(tc.arguments.clone(), ctx).await
+            });
             tokio::select! {
                 biased;
                 () = crate::agent::tools::task_cancelled(ctx) => {
@@ -698,7 +723,7 @@ impl ToolDispatcher {
             if let Some(path) = path {
                 self.read_files
                     .write()
-                    .insert(crate::agent::risk::normalize_path(path));
+                    .insert(observed_path(path, has_task_directory(ctx)));
             }
         }
         let mut result = DispatchResult::from_tool_output(out, effective_disposition);
@@ -829,19 +854,19 @@ impl ToolDispatcher {
     /// 这里不碰，仍由 `dispatch` 按顺序做（命令类工具也没有写路径声明）。
     /// 不该过模型审批的调用（非命令工具、直接拒绝、参数不全）什么都不发，`slot`
     /// 随之丢弃 —— `dispatch` 那边本来就不会走到模型审批段。
-    pub(crate) async fn prefetch_approval(
+    pub(super) async fn prefetch_approval(
         &self,
         tc: &ToolCall,
-        ctx: &ToolContext,
+        ctx: &mut ToolContext,
         event_name: &str,
         recent_messages: &[LlmMessage],
         slot: ApprovalSlot,
-        changed: bool,
+        prepared: Option<&PreparedCall>,
     ) {
         let Some(approver) = self.approver.as_deref() else {
             return;
         };
-        let Ok(facts) = self.resolve_call(tc, ctx) else {
+        let Ok(facts) = self.resolve_prepared(tc, ctx, prepared).await else {
             return;
         };
         let Some(command) = facts.command else {
@@ -850,7 +875,8 @@ impl ToolDispatcher {
         if facts.tool.validate_arguments(&tc.arguments).is_err() {
             return;
         }
-        let explicit_approval = facts.auto_force_approval || changed;
+        let explicit_approval =
+            facts.auto_force_approval || prepared.is_some_and(|p| p.change.is_some());
         let verdict = self
             .judge_command(
                 approver,
@@ -895,15 +921,39 @@ impl ToolDispatcher {
         //   3. 其余 → 工具自己声明的档位
         let resolved_approval_mode = self.resolved_approval_mode();
         let command_decision = declares_command.then(|| {
-            decide_command(
+            let source = match ctx.task_target.as_deref() {
+                Some(TaskTarget::Command(raw)) => ctx
+                    .task_context
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.directory())
+                    .map(|dir| (dir, raw.as_str())),
+                _ => None,
+            };
+            decide_command_in(
                 command.unwrap_or(""),
                 &resolved_approval_mode,
                 &self.agent_settings,
                 ctx.policy.as_deref(),
+                source,
             )
         });
         // 写到受保护路径时的档位来自规则表（默认强制审批，用户可改档/关闭）。
-        let protected_level = protected_path_level(path, path_write, ctx.policy.as_deref());
+        let mut protected_level = protected_path_level(path, path_write, ctx.policy.as_deref());
+        if let Some(TaskTarget::Path(raw)) = ctx.task_target.as_deref() {
+            // 例如自定义规则可以保护相对路径；加上目录不应取消原有保护。
+            protected_level = protected_level.max(protected_path_level(
+                Some(raw),
+                path_write,
+                ctx.policy.as_deref(),
+            ));
+            if let Some(path) = path.filter(|_| path_write != PathWrite::None) {
+                protected_level = protected_level.max(protected_path_level(
+                    Some(&task_directory::risk_path(path)),
+                    path_write,
+                    ctx.policy.as_deref(),
+                ));
+            }
+        }
         let mut effective_disposition = resolve_disposition(
             command_decision.as_ref().map(|d| d.disposition),
             tool.disposition(),
@@ -984,10 +1034,11 @@ impl ToolDispatcher {
         //   Overwrite —— 覆盖已存在的目标前要求已读过，新建放行。
         // 「目标存不存在」这一问是**机器相关**的：先问工具（本机写工具会用本机
         // stat 回答），工具不回答（动态工具 / 远端工具）才回落到 SFTP stat。
+        let task_directory = has_task_directory(ctx);
         match path_write {
             PathWrite::Edit => {
                 if let Some(path) = path {
-                    if !path_was_read(&self.read_files.read(), path) {
+                    if !path_was_read(&self.read_files.read(), path, task_directory) {
                         return Err(DispatchResult::from_tool_output(
                             ToolOutput::fail(
                                 format!("edit {}", path),
@@ -1001,7 +1052,7 @@ impl ToolDispatcher {
             PathWrite::Overwrite => {
                 if let Some(path) = path {
                     // 已读判定单独一句：parking_lot 的读 guard 不能带过下面的 `.await`。
-                    let already_read = path_was_read(&self.read_files.read(), path);
+                    let already_read = path_was_read(&self.read_files.read(), path, task_directory);
                     if !already_read {
                         let exists = match tool.target_exists(ctx, &tc.arguments).await {
                             Some(exists) => exists,
@@ -1284,6 +1335,8 @@ impl ToolDispatcher {
                 .map(|s| s.preview_before_approval)
                 .unwrap_or(false)
             {
+                // 文件存在性探测之后，预演还会另行读取远程内容。
+                task_directory::verify_context(ctx).await?;
                 let preview = match tool.preview_write(ctx, &tc.arguments).await {
                     Some(result) => result,
                     None => {
@@ -1409,10 +1462,37 @@ fn set_task_status(
         .is_some_and(|task| task.status.is_running() && task.transition_to(status))
 }
 
-/// read-before-edit：目标路径是否已被本任务成功读取（归一化比较）。
-/// 复用风险评估模块的 `normalize_path`（折叠 `//`、`.`、`..`、尾斜杠）。
-fn path_was_read(read_files: &std::collections::HashSet<String>, path: &str) -> bool {
-    read_files.contains(&crate::agent::risk::normalize_path(path))
+fn has_task_directory(ctx: &ToolContext) -> bool {
+    !ctx.local_side
+        && ctx
+            .task_context
+            .as_ref()
+            .is_some_and(|s| s.directory().is_some())
+}
+
+/// 风险评估会额外检查折叠后的路径，但远端可能经过符号链接。
+/// 读取 `/link/../a` 不能授权覆盖 `/a`，反之亦然。
+fn observed_path(path: &str, task_directory: bool) -> String {
+    if !task_directory || !path.starts_with('/') {
+        return crate::agent::risk::normalize_path(path);
+    }
+    let mut key = String::new();
+    for part in path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+    {
+        key.push('/');
+        key.push_str(part);
+    }
+    key
+}
+
+fn path_was_read(
+    read_files: &std::collections::HashSet<String>,
+    path: &str,
+    task_directory: bool,
+) -> bool {
+    read_files.contains(&observed_path(path, task_directory))
 }
 
 /// read-before-edit 拦截时的固定错误文案（xxx 为本次 edit 传入的 path）。
@@ -1563,8 +1643,21 @@ pub(crate) fn decide_command(
     settings: &AgentModeSettings,
     policy: Option<&SecurityPolicy>,
 ) -> CommandDecision {
+    decide_command_in(cmd, mode, settings, policy, None)
+}
+
+fn decide_command_in(
+    cmd: &str,
+    mode: &AgentMode,
+    settings: &AgentModeSettings,
+    policy: Option<&SecurityPolicy>,
+    source: Option<(&str, &str)>,
+) -> CommandDecision {
     let assessor = RiskAssessor::from_optional(policy);
-    let assessment = assessor.assess_command(cmd);
+    let mut assessment = assessor.assess_command(cmd);
+    if let Some((dir, raw)) = source {
+        assessment = assessment.worst(task_directory::command_risk(&assessor, dir, raw));
+    }
     // 命中规则的名字：规则表或自定义规则里查得到才有（档位来自命令名单时没有）。
     let rule_title = assessment
         .rule_id
@@ -1602,7 +1695,10 @@ pub(crate) fn decide_command(
             // 唯一差别。名单看的是剥壳后的 base（`sudo -n tail` 在它眼里就是
             // `sudo`），只有基础档知道"经 sudo 提权"这回事，所以理由优先用它的。
             let needs_confirm =
-                command_requires_confirmation(assessment.disposition, cmd, mode, settings);
+                command_requires_confirmation(assessment.disposition, cmd, mode, settings)
+                    || source.is_some_and(|(_, raw)| {
+                        command_requires_confirmation(assessment.disposition, raw, mode, settings)
+                    });
             // 档位来自风险规则（sudo 保底等）时带上规则名；来自命令名单时没有规则。
             let from_rule = needs_confirm && assessment.reason.is_some();
             CommandDecision {
@@ -2840,17 +2936,26 @@ mod tests {
     }
 
     #[test]
+    fn task_directory_read_is_not_proof_of_reading_a_different_symlink_target() {
+        let read = std::collections::HashSet::from([observed_path("/work/link/../a", true)]);
+        assert!(path_was_read(&read, "/work//./link/../a", true));
+        assert!(!path_was_read(&read, "/work/a", true));
+        let direct = std::collections::HashSet::from([observed_path("/work/a", true)]);
+        assert!(!path_was_read(&direct, "/work/link/../a", true));
+    }
+
+    #[test]
     fn path_was_read_matches_after_normalization() {
         let mut read = std::collections::HashSet::new();
         // 读取时带了冗余路径成分，编辑时用干净路径 → 归一化后应匹配
         read.insert(crate::agent::risk::normalize_path("/var//www/./app.js"));
-        assert!(path_was_read(&read, "/var/www/app.js"));
+        assert!(path_was_read(&read, "/var/www/app.js", false));
         // 尾斜杠差异也应匹配
-        assert!(path_was_read(&read, "/var/www/app.js/"));
+        assert!(path_was_read(&read, "/var/www/app.js/", false));
         // 未读过的路径不匹配
-        assert!(!path_was_read(&read, "/var/www/other.js"));
+        assert!(!path_was_read(&read, "/var/www/other.js", false));
         // 空集合不匹配任何路径
         let empty = std::collections::HashSet::new();
-        assert!(!path_was_read(&empty, "/var/www/app.js"));
+        assert!(!path_was_read(&empty, "/var/www/app.js", false));
     }
 }

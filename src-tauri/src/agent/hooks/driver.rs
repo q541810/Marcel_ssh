@@ -62,14 +62,25 @@ impl WorkflowRound<'_> {
         input
     }
 
-    pub(super) fn approved_call(&self, text: String, name: String, arguments: Value) -> LlmMessage {
+    pub(super) fn approved_call(
+        &self,
+        text: String,
+        name: String,
+        arguments: Value,
+        result: Option<EngineResult>,
+        approved_other_host: Option<String>,
+    ) -> LlmMessage {
         let call = ToolCall {
             id: format!("call_{}", uuid::Uuid::new_v4().simple()),
             name,
             arguments,
         };
         if let Some(hooks) = self.hooks.active() {
-            *hooks.workflow_call.lock() = Some(call.clone());
+            *hooks.workflow_call.lock() = Some(WorkflowCall {
+                call: call.clone(),
+                approved_other_host,
+                result,
+            });
         }
         let mut message = LlmMessage::assistant(text);
         message.tool_calls = Some(vec![call]);
@@ -89,7 +100,7 @@ impl PluginHooks {
                 .workflow_call
                 .lock()
                 .as_ref()
-                .is_some_and(|call| call.id == id && call.name == name && call.arguments == *params)
+                .is_some_and(|request| request.matches(id, name, params))
         })
     }
 }

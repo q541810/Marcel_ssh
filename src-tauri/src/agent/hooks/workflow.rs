@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
-use super::{intercepted, Hooks, PluginHooks};
+use super::{engine_results::EngineResult, intercepted, Hooks, PluginHooks, WorkflowCall};
 use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation::SubagentRole;
 use crate::agent::risk::Disposition;
 use crate::agent::task::{AgentMode, AgentStatus};
 use crate::agent::thinking_filter::strip_thinking_tags;
+use crate::agent::tool_dispatcher::workflow_arguments;
+use crate::agent::tools::{TaskDirectoryInput, TaskTarget, ToolContext};
 use crate::error::AppError;
 use crate::llm::manager::{PendingRetry, RetryCause, RetryPolicy};
 use crate::llm::provider::{LlmMessage, ToolCall, ToolDefinition};
@@ -289,7 +291,170 @@ impl PluginHooks {
     }
 }
 
+impl RequestedTool {
+    /// 只改给用户看的副本。原提案还要逐字段匹配流程身份、检查风险并准备实际执行。
+    fn resolve_approval(
+        &self,
+        approval: &mut Value,
+        input: TaskDirectoryInput,
+        directory: &str,
+        other_host: bool,
+    ) -> Result<(), String> {
+        if input != TaskDirectoryInput::Command {
+            // 内置文件工具不识别 host，额外参数不得伪装成审批卡片的目标机器。
+            approval["host"] = Value::Null;
+        } else if other_host {
+            return Ok(());
+        }
+        let original = ToolCall {
+            id: String::new(),
+            name: self.name.clone(),
+            arguments: Value::Object(self.arguments.clone()),
+        };
+        if let Some(args) = workflow_arguments(&original, input, directory)? {
+            approval["argumentsJson"] = Value::String(format!("{args:#}"));
+        }
+        Ok(())
+    }
+}
+
+impl WorkflowCall {
+    fn verify_target(&self, call: &ToolCall, target: Option<&TaskTarget>) -> Result<(), String> {
+        if self.call.id != call.id {
+            return Ok(());
+        }
+        let other = match target {
+            Some(TaskTarget::OtherHost(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        if !self.matches(&call.id, &call.name, &call.arguments)
+            || other != self.approved_other_host.as_deref()
+        {
+            return Err("流程工具与确认时的操作或目标机器不一致，未执行".into());
+        }
+        Ok(())
+    }
+}
+
+impl PluginHooks {
+    // 审批完成到工具准备之间也可能发生同名改指；不能用重新解析出的连接覆盖原决定。
+    pub(in crate::agent) fn verify_workflow_target(
+        &self,
+        call: &ToolCall,
+        target: Option<&TaskTarget>,
+    ) -> Result<(), String> {
+        if let Some(hooks) = self.active() {
+            if let Some(request) = hooks.workflow_call.lock().as_ref() {
+                request.verify_target(call, target)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WorkflowCall {
+    fn matches_directory_call(
+        &self,
+        call: &ToolCall,
+        input: TaskDirectoryInput,
+        directory: &str,
+    ) -> Result<bool, String> {
+        Ok(self.call.id == call.id
+            && self.call.name == call.name
+            && workflow_arguments(&self.call, input, directory)?.as_ref() == Some(&call.arguments))
+    }
+}
+
+impl PluginHooks {
+    /// 流程确认允许宿主显示真实目标，不能据此向 beforeTool 分享任务目录。
+    /// 只有从获准原参重算出的完整操作与派发相同时，才可用原提案通知插件。
+    pub(in crate::agent) fn workflow_hook_input(
+        &self,
+        call: &ToolCall,
+        input: Option<TaskDirectoryInput>,
+        ctx: &ToolContext,
+    ) -> Result<Option<ToolCall>, String> {
+        let (Some(hooks), Some(input), Some(TaskTarget::Command(_) | TaskTarget::Path(_))) =
+            (self.active(), input, ctx.task_target.as_deref())
+        else {
+            return Ok(None);
+        };
+        let slot = hooks.workflow_call.lock();
+        let Some(request) = slot.as_ref().filter(|r| r.call.id == call.id) else {
+            return Ok(None);
+        };
+        if let Some(directory) = ctx.task_context.as_ref().and_then(|s| s.directory()) {
+            if request.matches_directory_call(call, input, directory)? {
+                return Ok(Some(request.call.clone()));
+            }
+        }
+        Err("流程工具与确认时的操作不一致，未执行".into())
+    }
+}
+
 impl WorkflowRound<'_> {
+    async fn confirm_tool(
+        &self,
+        app: &AppHandle,
+        state: &AppState,
+        task_id: &str,
+        plugin: &str,
+        tool: &RequestedTool,
+    ) -> Result<Option<String>, LoopOutcome> {
+        let mut approval = tool.approval();
+        let binding = self
+            .registry
+            .get(&tool.name)
+            .and_then(|t| t.task_directory_input())
+            .and_then(|input| {
+                let tasks = state.agent_tasks.read();
+                let task = tasks.get(task_id)?;
+                let snapshot = task.extensions.as_ref()?.task_context()?;
+                Some((input, task.session_id.clone(), snapshot.clone()))
+            });
+        let Some((input, session, snapshot, directory)) = binding
+            .as_ref()
+            .and_then(|(i, s, ctx)| Some((*i, s, ctx, ctx.directory()?)))
+        else {
+            return self
+                .confirm(app, state, task_id, plugin, "tool", approval)
+                .await
+                .map(|()| None);
+        };
+        snapshot
+            .verify()
+            .await
+            .map_err(|_| intercepted("任务目录或参考资料已失效，请重新确认后再试".into()))?;
+        let host = crate::multi_host::optional_host(&approval)
+            .filter(|_| input == TaskDirectoryInput::Command);
+        let target = || async {
+            let Some(host) = host.as_deref() else {
+                return Ok::<_, LoopOutcome>(None);
+            };
+            // 仅按派发器的白名单查配置，不在用户同意前建立或借用会话。
+            let current = state.ssh_manager.get_connection_id(session).await;
+            let selected = crate::multi_host::resolve_connection(state, host, current.as_deref())
+                .await
+                .map_err(|e| intercepted(e.to_string()))?;
+            let other_host = current.as_deref() != Some(selected.id.as_str());
+            Ok(Some((selected.id, other_host)))
+        };
+        let expected = target().await?;
+        tool.resolve_approval(
+            &mut approval,
+            input,
+            directory,
+            expected.as_ref().is_some_and(|(_, other)| *other),
+        )
+        .map_err(intercepted)?;
+        self.confirm(app, state, task_id, plugin, "tool", approval)
+            .await?;
+        if target().await? != expected {
+            return Err(intercepted("审批后目标机器已变化，未执行任务命令".into()));
+        }
+        Ok(expected.and_then(|(id, other)| other.then_some(id)))
+    }
+
     pub(in crate::agent) async fn confirm(
         &self,
         app: &AppHandle,
@@ -356,8 +521,8 @@ impl WorkflowRound<'_> {
         })
     }
 
-    /// 自然收尾守卫要求继续、压缩恢复、模型截断及用户插话时，下一次请求应由
-    /// 模型处理。除首轮与完整工具轮外，只有用户确认的引擎续跑可提出新动作。
+    /// 自然收尾、压缩恢复及插话通常要交还模型。独立引擎没有这个后备路径，
+    /// 插话重置后从新输入重新决策，其余无法继续的步骤明确失败。
     pub(in crate::agent) async fn prepare(
         &self,
         app: &AppHandle,
@@ -370,25 +535,37 @@ impl WorkflowRound<'_> {
         let Some(hooks) = self.hooks.active() else {
             return Ok(None);
         };
-        *hooks.workflow_call.lock() = None;
+        // 先移走上轮唯一一次派发。即使插话、其他控制器拒绝或引擎调用失败，也不重放。
+        let previous = hooks.workflow_call.lock().take();
         let queued = self.team.take();
+        let independent = self.hooks.independent_engine();
+        let hand_to_model = || {
+            if independent {
+                Err(intercepted("独立任务引擎未能继续，不能自动转交模型".into()))
+            } else {
+                Ok(None)
+            }
+        };
         if interjected {
             self.engine.reset();
-            return Ok(None);
+            if !independent {
+                return Ok(None);
+            }
         }
-        let normal_step = self.round == 1 || !self.previous.is_empty();
-        if !normal_step && !self.engine.resuming() {
-            return Ok(None);
+        let normal_step = !interjected && (self.round == 1 || !self.previous.is_empty());
+        if !normal_step && !interjected && !self.engine.resuming() {
+            return hand_to_model();
         }
         // 已完成、被阻止或交回的团队步骤必须先把结果交给主模型。不能在此重新开队。
         if queued
             .as_ref()
             .is_some_and(|plan| plan.stopped(self.previous))
         {
-            return Ok(None);
+            return hand_to_model();
         }
 
-        let can_delegate = self.can_delegate(tools) && Self::has_target(state, task_id).await;
+        let can_delegate =
+            !independent && self.can_delegate(tools) && Self::has_target(state, task_id).await;
         // 先收齐每种协议的决定，确认来源唯一后再执行。旧工作流继续只得到原有字段。
         let mut proposal = None;
         if let Some(workflow) = self.hooks.workflow(EVENT).filter(|_| normal_step) {
@@ -409,17 +586,21 @@ impl WorkflowRound<'_> {
                 .choose(input, mode, can_delegate, Some(&names), &mut proposal)
                 .await?;
         }
-        if let Some(decision) = self
+        let engine_round = Self {
+            previous: if interjected { &[] } else { self.previous },
+            ..*self
+        };
+        let decision = engine_round
             .engine_action(
                 mode,
                 tools,
                 can_delegate,
                 proposal.as_ref().map(|(id, _)| *id),
+                previous.and_then(|request| request.result),
             )
-            .await?
-        {
-            proposal = Some(decision);
-        }
+            .await?;
+        let from_engine = decision.is_some();
+        let proposal = decision.or(proposal);
         let team = match queued {
             Some(plan) => Some(plan),
             None if normal_step => self.propose_team(mode, tools, can_delegate).await?,
@@ -431,19 +612,25 @@ impl WorkflowRound<'_> {
             return step.confirm(self, app, state, task_id).await.map(Some);
         }
         let Some((id, action)) = proposal else {
-            return Ok(None);
+            return hand_to_model();
         };
         let source = format!("本机流程插件「{id}」");
         match action {
-            Action::Model(_) => Ok(None),
+            Action::Model(_) => hand_to_model(),
             Action::Tool(tool) => {
-                self.confirm(app, state, task_id, id, "tool", tool.approval())
-                    .await?;
+                let other_host = self.confirm_tool(app, state, task_id, id, &tool).await?;
                 let text = format!("{source}申请调用「{}」，已获同意。", tool.name);
+                let result = if from_engine {
+                    self.engine_request(id, &tool.name)
+                } else {
+                    None
+                };
                 Ok(Some(self.approved_call(
                     text,
                     tool.name,
                     Value::Object(tool.arguments),
+                    result,
+                    other_host,
                 )))
             }
             Action::Finish(text) => Ok(Some(LlmMessage::assistant(format!(
@@ -459,7 +646,7 @@ impl WorkflowRound<'_> {
                     json!({ "reason":reason }),
                 )
                 .await?;
-                Ok(None)
+                hand_to_model()
             }
             Action::Subtask(request) => {
                 let arguments = json!(request);
@@ -470,6 +657,8 @@ impl WorkflowRound<'_> {
                     text,
                     SUBTASK.to_owned(),
                     arguments,
+                    None,
+                    None,
                 )))
             }
         }

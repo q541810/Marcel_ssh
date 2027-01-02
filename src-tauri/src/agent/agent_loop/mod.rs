@@ -31,6 +31,7 @@ use crate::AppState;
 
 mod model_routing;
 mod phases;
+mod task_context;
 pub(super) use model_routing::ModelRouting;
 mod tool_exec;
 
@@ -558,20 +559,27 @@ pub(super) async fn run_agent_loop(
         .as_ref()
         .map(|ext| ext.history_service(ProviderKind::HistorySummary));
     let summarizer_manager;
-    let summary = if let Some(service) = selection.as_ref().filter(|s| s.custom()) {
-        Summary::Plugin {
+    // 独立任务连历史摘要也不需要。没有模型接收摘要，不得为它解析凭据或触发压缩。
+    let summary = if llm_manager.is_disabled() {
+        None
+    } else if let Some(service) = selection.as_ref().filter(|s| s.custom()) {
+        Some(Summary::Plugin {
             service,
             persister: &persister,
-        }
+        })
     } else {
         summarizer_manager = resolve_summarizer_manager(&state, &conversation_id).await;
-        Summary::Builtin {
+        Some(Summary::Builtin {
             manager: summarizer_manager.as_deref().unwrap_or(&llm_manager),
             images: Some((&state, &conversation_id)),
             selection: selection.as_ref(),
             persister: Some(&persister),
-        }
+        })
     };
+    let task_context = extensions
+        .as_ref()
+        .and_then(|ext| ext.task_context())
+        .map(task_context::TaskData::new);
 
     // Create the dispatcher once and reuse it.
     let dispatcher = std::sync::Arc::new(ToolDispatcher::new(
@@ -626,7 +634,8 @@ pub(super) async fn run_agent_loop(
             &conversation_id,
             &mut messages,
             &mut task_tools,
-            &summary,
+            summary.as_ref(),
+            task_context.as_ref(),
             &persister,
             &llm_manager,
             &mut cancel_rx,

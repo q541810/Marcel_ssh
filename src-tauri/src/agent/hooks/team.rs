@@ -248,6 +248,6 @@ impl TeamStep {
         );
         // 包括最后一项都保留进度，下一轮由主模型汇总，避免插件重复提交同一队列。
         *round.team.0.lock() = Some(plan);
-        Ok(round.approved_call(text, SUBTASK.to_owned(), args))
+        Ok(round.approved_call(text, SUBTASK.to_owned(), args, None, None))
     }
 }

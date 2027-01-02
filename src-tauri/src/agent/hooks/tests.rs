@@ -343,7 +343,7 @@ fn observers() -> (PluginHooks, mpsc::Receiver<Notification>, tempfile::TempDir)
         controls: Arc::default(),
         mode_tools: Mutex::default(),
         workflow_call: Mutex::default(),
-        engine_text: None,
+        engine_access: None,
         latest: Mutex::new(Some(AcceptedText {
             text: Arc::from("最后提交的用户正文"),
             start: 0,

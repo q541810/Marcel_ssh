@@ -39,6 +39,40 @@ fn engine_text_budget_is_the_serialized_input_and_redaction_precedes_clipping() 
 }
 
 #[test]
+fn tool_result_and_user_share_the_wire_budget_with_independent_truncation_flags() {
+    let base = json!({"event":"agentEngine","independent":true});
+    let public = "统计🌻\n\"".repeat(100);
+    let user = "问题🌻\n\"".repeat(100);
+    for capacity in 256..290 {
+        let mut input = base.clone();
+        add_bodies(
+            &mut input,
+            "userText",
+            &user,
+            Some(("job_list", &public)),
+            capacity,
+        )
+        .unwrap();
+        assert!(input.to_string().len() <= capacity);
+        assert_eq!(input["truncated"], true);
+        assert_eq!(input["toolResults"][0]["truncated"], true);
+        let prefix = input["userText"].as_str().unwrap();
+        assert!(!prefix.is_empty() && user.starts_with(prefix));
+        let prefix = input["toolResults"][0]["text"].as_str().unwrap();
+        assert!(!prefix.is_empty() && public.starts_with(prefix));
+    }
+    let mut input = base.clone();
+    add_bodies(&mut input, "userText", "", Some(("job_list", "统计")), 256).unwrap();
+    assert!(input.get("userText").is_none() && input.get("truncated").is_none());
+    assert_eq!(
+        input["toolResults"],
+        json!([{"tool":"job_list","text":"统计","truncated":false}])
+    );
+    let mut input = base;
+    assert!(add_bodies(&mut input, "userText", "", Some(("job_list", &public)), 8).is_err());
+}
+
+#[test]
 fn engine_must_give_one_authorized_step_and_only_model_can_receive_context() {
     for invalid in [
         json!({}),

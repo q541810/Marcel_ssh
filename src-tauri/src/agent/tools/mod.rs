@@ -135,6 +135,10 @@ pub struct ToolContext {
     pub(in crate::agent) dispatch_approved: bool,
     /// 本轮派发器仅为获准的外层工具设置。子查询不继承，防止回调环路。
     pub(in crate::agent) invoke_tool: Option<crate::plugins::ToolInvoker>,
+    /// 只来自当前任务的已授权快照；切换执行侧或会话时不得沿用。
+    pub(in crate::agent) task_context: Option<crate::plugins::TaskContextSnapshot>,
+    /// 由宿主准备阶段保留，不能从工具参数或命令前缀反推授权。
+    pub(in crate::agent) task_target: Option<Arc<TaskTarget>>,
     pub event_name: Option<String>,
     /// 当前所属的 agent task id（agent_loop 构造时注入）。
     /// `subagent` 工具用它做子agent嵌套检查与子agent注册。
@@ -307,6 +311,8 @@ impl ToolContext {
             tool_call_id: None,
             dispatch_approved: false,
             invoke_tool: None,
+            task_context: None,
+            task_target: None,
             event_name: None,
             task_id: None,
             policy: None,
@@ -327,6 +333,8 @@ impl ToolContext {
     /// 用它做最后一道闸门（见该字段与 `tools/local_bash.rs` 的说明）。
     pub fn with_local_side(mut self, local: bool) -> Self {
         self.local_side = local;
+        self.task_context = None;
+        self.task_target = None;
         self.dispatch_approved = false;
         self.invoke_tool = None;
         self
@@ -353,6 +361,8 @@ impl ToolContext {
     /// Attach the owning agent task id (builder-style).
     pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
         self.task_id = Some(task_id.into());
+        self.task_context = None;
+        self.task_target = None;
         self.dispatch_approved = false;
         self.invoke_tool = None;
         self
@@ -367,6 +377,7 @@ impl ToolContext {
     /// Attach a tool call ID to this context so the tool can emit streaming events.
     pub fn with_tool_call_id(mut self, id: impl Into<String>) -> Self {
         self.tool_call_id = Some(id.into());
+        self.task_target = None;
         self.dispatch_approved = false;
         self.invoke_tool = None;
         self
@@ -393,6 +404,8 @@ impl ToolContext {
     pub fn fork_for(&self, session_id: impl Into<String>) -> Self {
         let mut next = self.clone();
         next.session_id = session_id.into();
+        next.task_context = None;
+        next.task_target = None;
         next.dispatch_approved = false;
         next.invoke_tool = None;
         next
@@ -727,6 +740,24 @@ pub enum CommandHost {
     Local,
 }
 
+/// 由真正执行 SSH 操作的工具声明；同名插件、MCP 和本机工具默认不继承。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskDirectoryInput {
+    Command,
+    File,
+    Directory(&'static str),
+    /// 仍须通过原有的 SFTP 绝对路径校验，不能借拼接消掉 `..`。
+    SftpFile,
+}
+
+/// 与调用位置绑定的原始输入或跨机目标，用于重新定档和复核主机。
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::agent) enum TaskTarget {
+    Command(String),
+    Path(String),
+    OtherHost(String),
+}
+
 /// Trait implemented by every agent tool.
 ///
 /// `private_interfaces` 豁免：`preview_write` 的 Err 载荷是
@@ -740,6 +771,11 @@ pub trait AgentTool: Send + Sync {
     /// 声明了它，用户中断时工具结果末尾就会带上「进程不保证已结束、请自行确认并
     /// 清理」的收尾提醒，与命令超时的提醒同一口径。新增任何「执行命令」的工具都要实现。
     fn command_host(&self) -> Option<CommandHost> {
+        None
+    }
+
+    /// 本工具是否使用任务的远程工作目录。它不限制绝对路径，也不授予任何权限。
+    fn task_directory_input(&self) -> Option<TaskDirectoryInput> {
         None
     }
 

@@ -705,9 +705,8 @@ pub(crate) async fn preview_write_for_approval(
         .get("path")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim()
         .to_string();
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return Err(EditPreviewError {
             summary: "write_file".into(),
             message: "Missing 'path' parameter".into(),
@@ -755,6 +754,10 @@ impl Default for ReadFileTool {
 impl AgentTool for ReadFileTool {
     fn name(&self) -> &str {
         "read_file"
+    }
+
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::File)
     }
 
     fn description(&self) -> &str {
@@ -858,6 +861,10 @@ impl AgentTool for WriteFileTool {
         "write_file"
     }
 
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::File)
+    }
+
     fn description(&self) -> &str {
         "Write UTF-8 text to a file on the remote server via SFTP, creating or \
          overwriting it. Maximum size: 1 MB per call; split larger writes. \
@@ -955,6 +962,10 @@ impl Default for EditFileTool {
 impl AgentTool for EditFileTool {
     fn name(&self) -> &str {
         "edit_file"
+    }
+
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::File)
     }
 
     fn description(&self) -> &str {
@@ -1082,6 +1093,10 @@ impl Default for ListDirectoryTool {
 impl AgentTool for ListDirectoryTool {
     fn name(&self) -> &str {
         "list_directory"
+    }
+
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::Directory("path"))
     }
 
     fn description(&self) -> &str {

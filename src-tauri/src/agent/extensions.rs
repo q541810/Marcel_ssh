@@ -4,14 +4,20 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 
+use super::conversation::{Conversation, ConversationDb};
 use super::hooks::PluginHooks;
 use super::task::AgentMode;
 use super::templates::TemplateManager;
 use super::tools::{self, ToolRegistry};
+use crate::config::connections::ConnectionStore;
+use crate::data::JsonStore;
 use crate::error::AppError;
 use crate::llm::provider::LlmMessage;
 use crate::memory::scope::{self, ManagementTargets, ScopeContext};
-use crate::plugins::{Installed, PluginError, PluginManager, ProviderBinding, ProviderKind};
+use crate::plugins::{
+    Installed, PluginError, PluginManager, ProviderBinding, ProviderKind, TaskContextSnapshot,
+};
+use crate::ssh::connection::SshManager;
 use crate::AppState;
 
 #[derive(Clone)]
@@ -20,6 +26,7 @@ pub(super) struct TaskExtensions {
     installed: Arc<[Installed]>,
     bindings: Arc<[ProviderBinding]>,
     interactive: bool,
+    task_context: Option<TaskContextSnapshot>,
     hooks: PluginHooks,
     inherited_tools: Option<Arc<std::collections::HashSet<String>>>,
 }
@@ -55,6 +62,7 @@ impl TaskExtensions {
             installed: installed.into(),
             bindings: bindings.into(),
             interactive,
+            task_context: None,
             hooks,
             inherited_tools: None,
         }))
@@ -71,6 +79,43 @@ impl TaskExtensions {
                 .or_else(|| self.inherited_tools.clone()),
             ..self.clone()
         }
+    }
+
+    pub(in crate::agent) fn task_context(&self) -> Option<&TaskContextSnapshot> {
+        self.task_context.as_ref()
+    }
+
+    pub(in crate::agent) async fn bind_task_context(
+        &mut self,
+        app: &AppHandle,
+        session_id: &str,
+        conversation_id: &str,
+        child: bool,
+        local_side: bool,
+    ) -> Result<(), AppError> {
+        // 后台唤醒不重新挑选上下文。子任务只能继承父快照，不能按子对话另取一份。
+        let inherited = self.task_context.take();
+        let next = if child {
+            inherited.and_then(|parent| parent.for_child(session_id, conversation_id, local_side))
+        } else if local_side || !self.interactive {
+            None
+        } else {
+            let target = Arc::new(TaskContextTarget::new(
+                &app.state::<AppState>(),
+                session_id,
+                conversation_id,
+            ));
+            self.host
+                .task_context_snapshot(session_id, conversation_id, move |child| {
+                    let target = target.clone();
+                    async move { target.resolve(child.as_deref()).await }
+                })
+        };
+        if let Some(snapshot) = &next {
+            snapshot.verify_for_start().await?;
+        }
+        self.task_context = next;
+        Ok(())
     }
 
     fn binding(&self, kind: ProviderKind) -> &ProviderBinding {
@@ -130,6 +175,75 @@ impl TaskExtensions {
         if let Some(names) = &self.inherited_tools {
             registry.limit_to_parent_tools(names);
         }
+    }
+}
+
+fn active_conversation(
+    db: &ConversationDb,
+    conversation_id: &str,
+) -> Result<Conversation, PluginError> {
+    db.get_conversation(conversation_id)
+        .map_err(|_| PluginError::Runtime("无法读取任务对话，请稍后重试".into()))?
+        .filter(|c| c.archived_at.is_none())
+        .ok_or_else(|| PluginError::Denied("任务对话已归档或不存在，请重新选择".into()))
+}
+
+fn task_connection(
+    db: &ConversationDb,
+    main: &str,
+    child: Option<&str>,
+) -> Result<String, PluginError> {
+    let conversation = active_conversation(db, main)?;
+    if conversation.parent_conversation_id.is_some() || conversation.connection_id.is_empty() {
+        return Err(PluginError::Denied("请重新打开对应机器的主对话".into()));
+    }
+    if let Some(child) = child {
+        let child = active_conversation(db, child)?;
+        if child.parent_conversation_id.as_deref() != Some(main)
+            || child.connection_id != conversation.connection_id
+        {
+            return Err(PluginError::Conflict);
+        }
+    }
+    Ok(conversation.connection_id)
+}
+
+/// 任务记录本身保存在 AppState 内；只保留目标复核所需的句柄，避免循环持有任务表。
+pub(crate) struct TaskContextTarget {
+    session: String,
+    main: String,
+    ssh: SshManager,
+    connections: JsonStore<ConnectionStore>,
+    conversations: Arc<ConversationDb>,
+}
+
+impl TaskContextTarget {
+    pub(crate) fn new(state: &AppState, session: &str, main: &str) -> Self {
+        Self {
+            session: session.to_owned(),
+            main: main.to_owned(),
+            ssh: state.ssh_manager.clone(),
+            connections: state.connection_store.clone(),
+            conversations: state.conversation_db.clone(),
+        }
+    }
+
+    /// 确认和执行采用同一判断。重连可复用终端编号，但不能沿用原握手的审批。
+    pub(crate) async fn resolve(&self, child: Option<&str>) -> Result<(String, u64), PluginError> {
+        let id = task_connection(&self.conversations, &self.main, child)?;
+        if self.connections.read().await.is_missing_server(&id) {
+            return Err(PluginError::Denied("请重新打开对应机器的主对话".into()));
+        }
+        // 无头连接没有用户可见的终端；端口 0 是本机 Linux 的私有套接字。
+        let connection = self
+            .ssh
+            .get_connection(&self.session)
+            .await
+            .filter(|c| {
+                !c.headless && c.port != 0 && c.connection_id.as_deref() == Some(id.as_str())
+            })
+            .ok_or_else(|| PluginError::Denied("请重新选择已连接的远程终端".into()))?;
+        Ok((id, connection.generation))
     }
 }
 
@@ -261,5 +375,35 @@ impl PluginMemory {
         TemplateManager::append_memory(&mut system.content, &section);
         system.estimate_cache.invalidate();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod task_context_tests {
+    use super::*;
+
+    #[test]
+    fn only_live_main_and_its_same_machine_child_are_eligible() {
+        let db = ConversationDb::in_memory().unwrap();
+        let main = db.create_conversation("server", "主对话").unwrap();
+        let other = db.create_conversation("server", "另一主对话").unwrap();
+        let child = db
+            .create_sub_conversation("server", "同机", &main.id)
+            .unwrap();
+        let remote = db
+            .create_sub_conversation("other", "异机", &main.id)
+            .unwrap();
+        assert_eq!(task_connection(&db, &main.id, None).unwrap(), "server");
+        assert_eq!(
+            task_connection(&db, &main.id, Some(&child.id)).unwrap(),
+            "server"
+        );
+        assert!(task_connection(&db, &other.id, Some(&child.id)).is_err());
+        assert!(task_connection(&db, &main.id, Some(&remote.id)).is_err());
+        assert!(task_connection(&db, &child.id, None).is_err());
+        db.archive_conversation(&child.id).unwrap();
+        assert!(task_connection(&db, &main.id, Some(&child.id)).is_err());
+        db.archive_conversation(&main.id).unwrap();
+        assert!(task_connection(&db, &main.id, None).is_err());
     }
 }

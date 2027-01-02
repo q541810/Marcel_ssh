@@ -287,10 +287,11 @@ impl PluginHooks {
 
     pub(in crate::agent) fn processes_tool(&self, name: &str) -> bool {
         self.active().is_some_and(|hooks| {
-            (!hooks.output_tools.is_empty()
-                && (name.starts_with("plugin__")
-                    || matches!(name, "job_list" | "web_search" | "http_get")
-                        && hooks.output_tools.values().flatten().any(|key| key == name)))
+            hooks.expects_engine_result(name)
+                || (!hooks.output_tools.is_empty()
+                    && (name.starts_with("plugin__")
+                        || matches!(name, "job_list" | "web_search" | "http_get")
+                            && hooks.output_tools.values().flatten().any(|key| key == name)))
                 || hooks.chain_targets(name).next().is_some()
         })
     }

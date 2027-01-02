@@ -169,6 +169,111 @@ fn agent_driver_only_observes_effective_names_and_cannot_bypass_subtask_approval
 }
 
 #[test]
+fn workflow_directory_approval_displays_effective_arguments_without_rewriting_the_request() {
+    use crate::agent::tools::ToolRegistry;
+    let registry = ToolRegistry::with_builtins();
+    let preview = |name: &str, arguments: Value, other: bool| {
+        let request = RequestedTool {
+            name: name.into(),
+            arguments: arguments.as_object().unwrap().clone(),
+        };
+        let input = registry.get(name).unwrap().task_directory_input().unwrap();
+        let mut approval = request.approval();
+        request
+            .resolve_approval(&mut approval, input, "/work", other)
+            .unwrap();
+        assert_eq!(Value::Object(request.arguments), arguments);
+        let displayed: Value =
+            serde_json::from_str(approval["argumentsJson"].as_str().unwrap()).unwrap();
+        (approval["host"].clone(), displayed)
+    };
+    let (host, file) = preview(
+        "read_file",
+        json!({"path":"link/../f", "host":"ignored", "limit":9007199254740993_u64}),
+        false,
+    );
+    assert!(host.is_null());
+    assert_eq!(file["path"], "/work/link/../f");
+    assert_eq!(file["limit"], 9007199254740993_u64);
+    assert_eq!(
+        preview("list_directory", json!({}), false).1["path"],
+        "/work"
+    );
+    assert_eq!(
+        preview("search_files", json!({}), false).1["directory"],
+        "/work"
+    );
+    let absolute = json!({"path":"/outside"});
+    assert_eq!(preview("write_file", absolute.clone(), false).1, absolute);
+
+    let raw = "cd -P '/tmp' || exit 1\npwd";
+    let command = json!({"command":raw, "description":"核对当前目录"});
+    for mut args in [command, json!({"command":raw, "host":"current"})] {
+        let (_, actual) = preview("bash", args.clone(), false);
+        args["command"] = json!(format!("cd -P '/work' || exit 1\n{raw}"));
+        assert_eq!(actual, args);
+    }
+    let remote = json!({"command":"pwd", "host":"another"});
+    let (host, actual) = preview("bash", remote.clone(), true);
+    assert_eq!(host, "another");
+    assert_eq!(actual, remote);
+}
+
+#[test]
+fn workflow_directory_approval_checks_all_arguments_before_reusing_the_request() {
+    let request = WorkflowCall {
+        call: ToolCall {
+            id: "request".into(),
+            name: "list_directory".into(),
+            arguments: json!({"limit": 2}),
+        },
+        approved_other_host: None,
+        result: None,
+    };
+    let input = TaskDirectoryInput::Directory("path");
+    let mut effective = request.call.clone();
+    effective.arguments["path"] = json!("/work");
+    let matches = |call: &ToolCall| {
+        request
+            .matches_directory_call(call, input, "/work")
+            .unwrap()
+    };
+    assert!(matches(&effective));
+    assert_eq!(request.call.arguments, json!({"limit": 2}));
+    effective.arguments["limit"] = json!(3);
+    assert!(!matches(&effective));
+    effective.arguments["limit"] = json!(2);
+    effective.arguments["path"] = json!("/another");
+    assert!(!matches(&effective));
+    effective.arguments["path"] = json!("/work");
+    effective.id = "another-request".into();
+    assert!(!matches(&effective));
+}
+
+#[test]
+fn directory_approval_pins_the_actual_connection_until_dispatch() {
+    let mut request = WorkflowCall {
+        call: ToolCall {
+            id: "request".into(),
+            name: "bash".into(),
+            arguments: json!({"host":"alias", "command":"pwd"}),
+        },
+        approved_other_host: Some("first".into()),
+        result: None,
+    };
+    let first = TaskTarget::OtherHost("first".into());
+    let changed = TaskTarget::OtherHost("second".into());
+    let local = TaskTarget::Command("pwd".into());
+    request.verify_target(&request.call, Some(&first)).unwrap();
+    for target in [Some(&changed), Some(&local), None] {
+        assert!(request.verify_target(&request.call, target).is_err());
+    }
+    request.approved_other_host = None;
+    request.verify_target(&request.call, Some(&local)).unwrap();
+    assert!(request.verify_target(&request.call, Some(&first)).is_err());
+}
+
+#[test]
 fn agent_driver_role_is_explicit_and_only_narrows_the_parents_tools() {
     let request = json!({"subtask":{"description":"核对","prompt":"检查",
         "role":{"name":"只读检查员","instructions":"只检查状态","tools":["read_file"]}}});

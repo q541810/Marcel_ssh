@@ -32,6 +32,10 @@ impl AgentTool for SearchFilesTool {
         "search_files"
     }
 
+    fn task_directory_input(&self) -> Option<super::TaskDirectoryInput> {
+        Some(super::TaskDirectoryInput::Directory("directory"))
+    }
+
     fn description(&self) -> &str {
         "Recursively search for a pattern in files under a directory on the remote \
          server (grep -rnI). By default the pattern is a fixed string; pass `regex=true` \

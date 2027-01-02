@@ -3,6 +3,9 @@ use super::*;
 use crate::commands::agent_lifecycle;
 use crate::plugins::{test_javascript_bundle, ENGINE_REPLY_TEXT, ENGINE_USER_TEXT};
 
+#[path = "plugin_engine_results_tests.rs"]
+mod results;
+
 const OWNER: &str = "scripted.engine";
 const INSERT: &str = "改为只汇总，不再继续";
 const FIRST: &str = "答复一🌻";
@@ -85,6 +88,7 @@ async fn fixture(host: &PluginManager, case: Case, index: usize) -> Installed {
         export function run(op, raw) {
             const check = ok => { if (!ok) throw Error() };
             const input = JSON.parse(raw).input;
+            check(!('toolResults' in input) && !('independent' in input));
             if (op === 2) {
                 check(!('userText' in input) && !('replyText' in input));
                 return {result:test === 'Conflict' ? {model:true} : {}};

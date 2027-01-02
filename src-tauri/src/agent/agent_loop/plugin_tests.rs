@@ -10,6 +10,8 @@ mod history_tests;
 mod hook_tests;
 #[path = "plugin_image_tests.rs"]
 mod image_tests;
+#[path = "plugin_independent_tests.rs"]
+mod independent_tests;
 #[path = "plugin_memory_tests.rs"]
 mod memory_tests;
 #[path = "plugin_model_routing_tests.rs"]

@@ -50,6 +50,13 @@ impl AgentTool for Replacement {
         self.original.name()
     }
 
+    fn task_directory_input(&self) -> Option<crate::agent::tools::TaskDirectoryInput> {
+        if self.binding.plugin_id.is_some() {
+            return None;
+        }
+        self.original.task_directory_input()
+    }
+
     fn description(&self) -> &str {
         self.description
             .as_deref()

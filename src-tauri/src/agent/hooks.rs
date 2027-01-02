@@ -21,6 +21,7 @@ use crate::plugins::{
 };
 
 mod context;
+mod engine_results;
 mod mode;
 pub(super) mod reply_stream;
 #[cfg(test)]
@@ -51,8 +52,8 @@ struct Hooks {
     controls: Arc<[(HookEvent, ExtensionTarget)]>,
     mode_tools: Mutex<Option<mode::ModeTools>>,
     // 本轮唯一一次经用户同意的流程派发。不能靠模型可伪造的调用 ID 前缀识别。
-    workflow_call: Mutex<Option<ToolCall>>,
-    engine_text: Option<EngineText>,
+    workflow_call: Mutex<Option<WorkflowCall>>,
+    engine_access: Option<EngineAccess>,
     latest: Mutex<Option<AcceptedText>>,
     observers: Mutex<BTreeMap<String, mpsc::Sender<Notification>>>,
     finished: AtomicBool,
@@ -80,11 +81,25 @@ struct AcceptedText {
     sent_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+struct WorkflowCall {
+    call: ToolCall,
+    approved_other_host: Option<String>,
+    result: Option<engine_results::EngineResult>,
+}
+
+impl WorkflowCall {
+    fn matches(&self, id: &str, name: &str, arguments: &Value) -> bool {
+        self.call.id == id && self.call.name == name && self.call.arguments == *arguments
+    }
+}
+
 /// 独立授权属于被组合选中的引擎修订，不能因为其它事件获准读正文就共享。
-struct EngineText {
+struct EngineAccess {
     target: ExtensionTarget,
+    independent: bool,
     user: bool,
     reply: bool,
+    tools: Vec<String>,
 }
 
 impl PluginHooks {
@@ -101,7 +116,7 @@ impl PluginHooks {
         let mut targets = BTreeMap::<_, Vec<_>>::new();
         let mut output_tools = BTreeMap::new();
         let mut chain_tools = BTreeMap::new();
-        let mut engine_text = None;
+        let mut engine_access = None;
         for item in installed {
             let Some(services) = &item.manifest.services else {
                 continue;
@@ -129,10 +144,17 @@ impl PluginHooks {
                             tool::chain::ChainGrant::new(item, &services.chain_tools),
                         );
                     } else if hook.event == HookEvent::AgentEngine {
-                        engine_text = Some(EngineText {
+                        // check_grants 已核对清单声明。接管流程不等于获准读取任何一类正文。
+                        engine_access = Some(EngineAccess {
                             target: ExtensionTarget::from(item),
+                            independent: services.independent_engine,
                             user: item.grants.iter().any(|g| g == ENGINE_USER_TEXT),
                             reply: item.grants.iter().any(|g| g == ENGINE_REPLY_TEXT),
+                            tools: if item.grants.iter().any(|g| g == "engine.toolResults") {
+                                services.engine_tools.clone()
+                            } else {
+                                Vec::new()
+                            },
                         });
                     }
                 }
@@ -140,6 +162,13 @@ impl PluginHooks {
         }
         if targets.is_empty() {
             return Self::default();
+        }
+        // 冲突仍由流程检查报错，不能让最后遍历到的引擎先取得权限。
+        if !matches!(
+            targets.get(&HookEvent::AgentEngine).map(Vec::as_slice),
+            Some([_])
+        ) {
+            engine_access = None;
         }
         // 跟随全局时仍按插件标识执行。组合按本轮快照的成员顺序筛选每种事件。
         if !host.uses_profile() {
@@ -159,7 +188,7 @@ impl PluginHooks {
             active,
             output_tools,
             chain_tools,
-            engine_text,
+            engine_access,
         )
     }
 
@@ -170,7 +199,7 @@ impl PluginHooks {
         active: bool,
         output_tools: BTreeMap<String, Vec<String>>,
         chain_tools: BTreeMap<String, tool::chain::ChainGrant>,
-        engine_text: Option<EngineText>,
+        engine_access: Option<EngineAccess>,
     ) -> Self {
         Self(Some(Arc::new(Hooks {
             host: host.clone(),
@@ -182,11 +211,26 @@ impl PluginHooks {
             controls,
             mode_tools: Mutex::default(),
             workflow_call: Mutex::default(),
-            engine_text,
+            engine_access,
             latest: Mutex::default(),
             observers: Mutex::default(),
             finished: AtomicBool::new(false),
         })))
+    }
+
+    /// 休眠的作业通知也要尊重组合的独立选择，但不能因此激活引擎。
+    pub(super) fn independent_engine_selected(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|hooks| hooks.engine_access.as_ref())
+            .is_some_and(|access| access.independent)
+    }
+
+    pub(crate) fn independent_engine(&self) -> bool {
+        self.independent_engine_selected()
+            && self
+                .active()
+                .is_some_and(|hooks| !hooks.finished.load(Ordering::Acquire))
     }
 
     pub(crate) fn checks_user_message(&self) -> bool {
@@ -266,7 +310,10 @@ impl PluginHooks {
         let remember = self.has(HookEvent::BeforeModel)
             || self.has(HookEvent::ConversationEnd)
             || self.has(HookEvent::RequestTransform)
-            || hooks.engine_text.as_ref().is_some_and(|access| access.user);
+            || hooks
+                .engine_access
+                .as_ref()
+                .is_some_and(|access| access.user);
         if !remember && !self.checks_user_message() {
             return Ok(CheckedInput::default());
         }

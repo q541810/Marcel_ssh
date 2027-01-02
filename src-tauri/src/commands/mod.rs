@@ -29,6 +29,7 @@ pub mod plugin_quota;
 pub mod plugin_remote;
 pub mod plugin_resources;
 pub mod plugin_service_web;
+pub mod plugin_task_context;
 pub mod plugin_terminal;
 pub mod plugins;
 pub mod port_forward;

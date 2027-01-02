@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde_json::Map;
 
 use super::*;
-use crate::agent::hooks::{visible, EngineText};
+use crate::agent::hooks::{visible, EngineAccess};
 
 #[derive(Default)]
 enum Stage {
@@ -65,9 +65,38 @@ fn add_text(input: &mut Value, field: &str, text: &str, capacity: usize) -> Resu
     Ok(())
 }
 
+/// 状态与工具名称优先保留。两种正文同时存在时先为工具预留至多一半的余量，
+/// 用户输入较短时再把剩下的字节全部给工具。每项独立标注截断，不改变旧协议。
+fn add_bodies(
+    input: &mut Value,
+    field: &str,
+    text: &str,
+    result: Option<(&str, &str)>,
+    capacity: usize,
+) -> Result<(), ()> {
+    let Some((name, public)) = result else {
+        return add_text(input, field, text, capacity);
+    };
+    input["toolResults"] = json!([{"tool":name, "text":"", "truncated":false}]);
+    if !text.trim().is_empty() {
+        let half = capacity.checked_sub(input.to_string().len()).ok_or(())? / 2;
+        let reserve = if public.len() < half {
+            half.min(json!(public).to_string().len() - 2)
+        } else {
+            half
+        };
+        add_text(input, field, text, capacity - reserve)?;
+    }
+    let budget = capacity.checked_sub(input.to_string().len()).ok_or(())?;
+    let end = visible::prefix_len(public, budget);
+    input["toolResults"][0]["text"] = Value::String(public[..end].to_owned());
+    input["toolResults"][0]["truncated"] = Value::Bool(end < public.len());
+    Ok(())
+}
+
 impl Workflow<'_> {
-    fn reader(&self, target: &ExtensionTarget) -> Option<&EngineText> {
-        self.hooks.engine_text.as_ref().filter(|access| {
+    fn reader(&self, target: &ExtensionTarget) -> Option<&EngineAccess> {
+        self.hooks.engine_access.as_ref().filter(|access| {
             self.event == ENGINE
                 && access.target.id == target.id
                 && access.target.revision == target.revision
@@ -80,8 +109,9 @@ impl Workflow<'_> {
         input: &mut Value,
         field: &str,
         text: &str,
+        result: Option<(&str, &str)>,
     ) -> Result<(), LoopOutcome> {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && result.is_none() {
             return Ok(());
         }
         let capacity = self
@@ -95,7 +125,7 @@ impl Workflow<'_> {
                     target.id
                 ))
             })?;
-        add_text(input, field, text, capacity).map_err(|_| {
+        add_bodies(input, field, text, result, capacity).map_err(|_| {
             intercepted(format!(
                 "插件 {} 的缓冲区无法容纳本次任务引擎输入，请检查插件和引擎状态",
                 target.id
@@ -252,6 +282,7 @@ impl WorkflowRound<'_> {
         tools: &[ToolDefinition],
         can_delegate: bool,
         prior: Option<&str>,
+        result: Option<EngineResult>,
     ) -> Result<Option<(&str, Action)>, LoopOutcome> {
         let Some(engine) = self.hooks.workflow(ENGINE) else {
             return Ok(None);
@@ -264,22 +295,54 @@ impl WorkflowRound<'_> {
         single_decision(prior, &target.id)?;
         let names = self.driver_tools(tools);
         let mut input = self.engine_input(mode, can_delegate, &names);
-        if engine.reader(target).is_some_and(|access| access.user) {
-            // 只取宿主已接收的输入。模型侧的 user 消息还可能是内部补问、作业通知或摘要。
-            let accepted = engine.hooks.latest.lock().clone();
-            if let Some(latest) = accepted {
-                engine
-                    .add_engine_text(target, &mut input, "userText", &latest.text)
-                    .await?;
-            }
+        let access = engine
+            .reader(target)
+            .ok_or_else(|| intercepted("任务引擎授权已失效，请检查对话组合".into()))?;
+        if access.independent {
+            input["independent"] = Value::Bool(true);
         }
-        let value = engine.invoke(target, input).await.map_err(intercepted)?;
+        // 只取宿主已接收的输入。模型侧的 user 消息还可能是内部补问、作业通知或摘要。
+        let accepted = if access.user {
+            engine.hooks.latest.lock().clone()
+        } else {
+            None
+        };
+        let result = result.filter(|r| !access.tools.is_empty() && r.matches(self));
+        engine
+            .add_engine_text(
+                target,
+                &mut input,
+                "userText",
+                accepted.as_ref().map_or("", |latest| latest.text.as_ref()),
+                result.as_ref().map(EngineResult::contents),
+            )
+            .await?;
+        // 加工期间组合可能失效。即使已丢弃投影，也不能让旧组合再进入引擎。
+        let decision = async {
+            match result {
+                Some(result) => result.invoke(self.hooks, target, input).await,
+                None => engine.invoke(target, input).await,
+            }
+        };
+        let value = self
+            .hooks
+            .guard_controls(Box::pin(decision))
+            .await
+            .and_then(|value| value)
+            .map_err(intercepted)?;
         let step = Step::parse(value, mode, can_delegate, &names).map_err(|_| {
             intercepted(format!(
                 "插件 {} 的任务引擎未选择合法的下一步，请检查组合和工具权限",
                 target.id
             ))
         })?;
+        // pause 恢复后会请求模型，不能等用户同意后才拒绝这项无效提议。
+        if access.independent && !matches!(step.action, Action::Tool(_) | Action::Finish(_)) {
+            return Err(intercepted(format!(
+                "插件 {} 的独立任务引擎只能选择工具或结束，不能转交模型",
+                target.id
+            )));
+        }
         Ok(Some((&target.id, self.engine.accept(&target.id, step))))
     }
 
@@ -301,7 +364,7 @@ impl WorkflowRound<'_> {
         let mut input = self.reply_input(mode, reply.chars().count());
         if engine.reader(target).is_some_and(|access| access.reply) {
             engine
-                .add_engine_text(target, &mut input, "replyText", reply)
+                .add_engine_text(target, &mut input, "replyText", reply, None)
                 .await?;
         }
         let value = engine.invoke(target, input).await.map_err(intercepted)?;

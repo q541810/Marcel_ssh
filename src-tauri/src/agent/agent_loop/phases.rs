@@ -11,16 +11,13 @@ use tauri::AppHandle;
 use tokio::sync::mpsc;
 
 use super::{
-    build_job_settlement_notice, classify_text_reply, forward_compaction_event, is_task_cancelled,
-    round_context_snapshot, PersistedAssistantToolCall, TextReply, EMPTY_REPLY_MAX_RETRIES,
-    EMPTY_REPLY_NUDGE,
+    classify_text_reply, forward_compaction_event, is_task_cancelled, round_context_snapshot,
+    PersistedAssistantToolCall, TextReply, EMPTY_REPLY_MAX_RETRIES, EMPTY_REPLY_NUDGE,
 };
 use crate::agent::completion::LoopOutcome;
 use crate::agent::conversation::ConversationDb;
-use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin, ROLE_NOTICE};
-use crate::agent::plan_handler::{
-    build_plan_context, is_plan_context_message, plan_finish_reminder,
-};
+use crate::agent::conversation_persister::{ConversationPersister, PromptOrigin};
+use crate::agent::plan_handler::{build_plan_context, is_plan_context_message};
 use crate::agent::thinking_filter::{filter_thinking_tags, ThinkingFilterState};
 use crate::agent::tools::hand_back::HandBack;
 use crate::config::settings::AgentModeSettings;
@@ -31,6 +28,9 @@ use crate::llm::provider::{LlmMessage, ToolCall};
 use crate::llm::streaming::{AttemptUsage, StreamEvent};
 use crate::AppState;
 
+#[path = "finish_turn.rs"]
+mod finish;
+pub(super) use finish::finish_turn;
 #[path = "forward_stream.rs"]
 mod forward_stream;
 
@@ -316,7 +316,8 @@ pub(super) async fn request_round_reply(
     conversation_id: &str,
     messages: &mut Vec<LlmMessage>,
     task_tools: &mut crate::agent::manager::TaskTools,
-    summary: &crate::agent::history_services::Summary<'_>,
+    summary: Option<&crate::agent::history_services::Summary<'_>>,
+    task_context: Option<&super::task_context::TaskData<'_>>,
     persister: &ConversationPersister,
     llm_manager: &std::sync::Arc<LlmManager>,
     mut cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -343,42 +344,40 @@ pub(super) async fn request_round_reply(
     // 需要的能力，比多付一份说明严重得多。
     let mut tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
 
-    // 0.5 运行时上下文治理（pressure 触发，对齐 DSH compaction）：
-    //     估算 token 超窗口阈值（context_window × 0.8）时，先修剪旧工具结果，
-    //     再对旧轮次做 LLM 摘要替换。压缩全过程经 on_event 实时发前端事件
-    //     （开始即显示进行中卡片，摘要文本增量实时推送，可感知/可监视）。
-    //     成功写入会话库后才通过事件通知前端更新视图。失败不阻断任务。
-    let on_event = |ev: crate::agent::context::CompactionEvent| {
-        forward_compaction_event(app, event_name, ev);
-    };
-    let run = crate::agent::context::compact_if_needed(
-        messages,
-        summary,
-        tools,
-        agent_settings.context_window,
-        *pressure_anchor,
-        crate::agent::context::CompactionTrigger::Pressure,
-        cancel_rx,
-        &on_event,
-    )
-    .await;
-    if let Some(outcome) = &run.outcome {
-        crate::memory::reflect::on_compacted(state, conversation_id);
-        // 旧锚点代表压缩前的请求，不能再次用于判断是否需要压缩。
-        *pressure_anchor = None;
-        log::info!(
-            "Agent {} compacted: {} messages, ~{} tokens",
-            task_id,
-            outcome.shadowed_messages,
-            outcome.shadowed_tokens
-        );
-    }
-
-    // 这次压缩刚给本会话造出归档段：同一次请求就该带上 read_history，不拖到
-    // 下一轮——模型越早知道能回读原文，越不会去重跑已经不可复现的现场。
-    if run.outcome.is_some() {
-        restore_plan_context(state, task_id, messages);
-        tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
+    if let Some(summary) = summary {
+        // 0.5 运行时上下文治理（pressure 触发，对齐 DSH compaction）：
+        //     估算 token 超窗口阈值（context_window × 0.8）时，先修剪旧工具结果，
+        //     再对旧轮次做 LLM 摘要替换。压缩全过程经 on_event 实时发前端事件
+        //     （开始即显示进行中卡片，摘要文本增量实时推送，可感知/可监视）。
+        //     成功写入会话库后才通过事件通知前端更新视图。失败不阻断任务。
+        let on_event = |ev: crate::agent::context::CompactionEvent| {
+            forward_compaction_event(app, event_name, ev);
+        };
+        let run = crate::agent::context::compact_if_needed(
+            messages,
+            summary,
+            tools,
+            agent_settings.context_window,
+            *pressure_anchor,
+            crate::agent::context::CompactionTrigger::Pressure,
+            cancel_rx,
+            &on_event,
+        )
+        .await;
+        if let Some(outcome) = &run.outcome {
+            crate::memory::reflect::on_compacted(state, conversation_id);
+            // 旧锚点代表压缩前的请求，不能再次用于判断是否需要压缩。
+            *pressure_anchor = None;
+            log::info!(
+                "Agent {} compacted: {} messages, ~{} tokens",
+                task_id,
+                outcome.shadowed_messages,
+                outcome.shadowed_tokens
+            );
+            // 这次压缩刚给本会话造出归档段：同一次请求就该带上 read_history。
+            restore_plan_context(state, task_id, messages);
+            tools = task_tools.tools_for_round(is_subtask, &persister.conv_db, conversation_id);
+        }
     }
 
     // 在压缩结束后、请求发出前接纳插话。上一轮的输出、工具及其结果都已完整入库。
@@ -427,6 +426,11 @@ pub(super) async fn request_round_reply(
     if *cancel_rx.borrow() || is_task_cancelled(state, task_id) {
         return RoundOutcome::Stop(LoopOutcome::Cancelled);
     }
+    if let Some(data) = task_context {
+        if let Err(error) = data.verify().await {
+            return RoundOutcome::Stop(LoopOutcome::failed(error.to_string()));
+        }
+    }
     if let Some(reply) = reply {
         if let Err(error) = hooks.verify_controls().await {
             return RoundOutcome::Stop(LoopOutcome::failed(error));
@@ -438,6 +442,13 @@ pub(super) async fn request_round_reply(
         *overflow_retries = 0;
         return RoundOutcome::Reply(reply);
     }
+
+    let Some(summary) = summary else {
+        // 请求模型、未选择动作或收尾守卫要求补问，都不能让独立任务转入模型路径。
+        return RoundOutcome::Stop(LoopOutcome::failed(
+            "独立任务引擎请求了宿主模型或没有给出可执行的下一步，已停止任务".into(),
+        ));
+    };
 
     // 只有流程决定请求模型才调用临时历史、正文和发出前检查。失败或取消也自动恢复。
     let mut projection = match Box::pin(hooks.project_request(
@@ -497,17 +508,29 @@ pub(super) async fn request_round_reply(
     // 这一轮请求的上下文构成估算（system / 工具 schema / 对话消息）。
     // 只用于界面展示「上下文都花在哪了」，不参与任何压缩判定；取在发请求
     // **之前**，与真正发出去的 messages/tools 同一份。
-    let breakdown = crate::agent::context::meter::context_breakdown(projection.messages(), tools);
+    let guard = super::task_context::RequestGuard::new(task_context, policy.policy());
+    let request_messages = guard.messages(projection.messages());
+    let breakdown = crate::agent::context::meter::context_breakdown(&request_messages, tools);
 
     // 1. Call LLM (streaming) — with cancellation support
     let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
     let (interrupt, interrupted) = tokio::sync::oneshot::channel();
     let streaming = stream.is_some();
     let defer_reply = hooks.transforms_reply();
+    let mut visible = hooks.tool_previews(workflow.registry, tools.names());
+    // 流式片段还不能确定最终目录或目标主机，只展示占位，等派发器发布生效参数。
+    if task_context.is_some_and(|data| data.has_directory()) {
+        std::sync::Arc::make_mut(&mut visible).retain(|name| {
+            workflow
+                .registry
+                .get(name)
+                .is_some_and(|tool| tool.task_directory_input().is_none())
+        });
+    }
     let forward = forward_stream::Forward {
         app: app.clone(),
         event_name: event_name.to_string(),
-        visible: hooks.tool_previews(workflow.registry, tools.names()),
+        visible,
         defer_reply,
         stream,
         cancel: cancel_rx.clone(),
@@ -520,12 +543,12 @@ pub(super) async fn request_round_reply(
     let mut routing =
         model_routing.map(|route| route.round(app, state, task_id, conversation_id, workflow));
     let request = llm_manager.stream_chat_with_route(
-        projection.messages(),
+        &request_messages,
         tools.definitions(),
         &tx,
         Some(&mut cancel_rx),
         &mut invalidated_provider_outputs,
-        policy.policy(),
+        guard.policy(),
         routing
             .as_mut()
             .map(|round| round as &mut dyn crate::llm::manager::ModelRoute),
@@ -537,6 +560,7 @@ pub(super) async fn request_round_reply(
         _ = interrupted, if streaming => Err(AppError::Agent("流式处理未完成，已中止请求".into())),
         result = Box::pin(hooks.guard_controls(guarded)) => result.unwrap_or_else(|reason| Err(AppError::Agent(reason))),
     };
+    drop(request_messages);
     drop(projection);
     drop(tx);
     let (attempts, stream) = forwarder.await.unwrap_or_else(|err| {
@@ -844,97 +868,6 @@ pub(super) async fn finish_text_reply(
         hand_back,
     )
     .await
-}
-
-/// 回合收尾守卫（自然结束、子 agent 交回与「只放了建议卡片」三条结束路径共用）：
-/// 作业结算告知注入 → 计划收尾提醒 → 取消兜底 → 返回完成或交回。
-/// 调用前这一轮的消息必须已经落库并进了消息链。
-///
-/// `hand_back` = 这一轮是子 agent 交回：守卫全部照常，只有最后的收尾不同——
-/// 任务记下「这次是交回」，前端收到的是 `AwaitingParent` 而不是 `Done`（见
-/// `tools/hand_back.rs`）。
-pub(super) async fn finish_turn(
-    state: &AppState,
-    task_id: &str,
-    messages: &mut Vec<LlmMessage>,
-    persister: &ConversationPersister,
-    policy: FinishPolicy,
-    final_text: String,
-    hand_back: Option<&HandBack>,
-) -> TextReplyOutcome {
-    // (a) 已结算待通知的作业：注入为一条通知，然后 continue 'round——
-    //     回 for round 下一轮，让模型看到 notice 并 job_output 收集
-    //     （不能 break 走 Done，那会把结局丢掉）。
-    //     本机作业与远端作业同构、同属这套「跑完再开一轮」的语义，所以
-    //     两边的结算**并进同一个列表**（各自的 `take_...` 只在自己的
-    //     在册表里置「已播报」，合起来不会重复告知同一条作业）；按启动
-    //     时间重排一次，通知里的先后与实际发生顺序一致。
-    let mut settled_jobs = state.command_exec.take_settled_jobs_for_task(task_id);
-    settled_jobs.extend(state.local_command_exec.take_settled_jobs_for_task(task_id));
-    settled_jobs.sort_by_key(|job| job.started_at_millis);
-    if !settled_jobs.is_empty() {
-        let still_running = super::count_running_jobs(
-            &state.command_exec,
-            &state.local_command_exec,
-            &persister.conversation_id,
-            Some(task_id),
-        )
-        .await;
-        let notice = build_job_settlement_notice(&settled_jobs, still_running);
-        log::info!(
-            "Agent {} job settled notice: {}",
-            task_id,
-            notice.lines().next().unwrap_or_default()
-        );
-        // 落库 role=notice（不是 user）：它是系统写的告知，不是用户打的
-        // 字 —— 回读时显示成「系统告知」，与跨轮唤醒那条同一个身份。
-        if let Some(db_id) = persister.save_msg(ROLE_NOTICE, &notice, None, None) {
-            let mut m = LlmMessage::user(notice);
-            m.db_id = Some(db_id);
-            messages.push(m);
-        } else {
-            messages.push(LlmMessage::user(notice));
-        }
-        return TextReplyOutcome::Continue;
-    }
-
-    // 最后一次请求已给出完整结论时正常收尾，选中的消息由队列开新任务。
-    // 不能为了插话让已完成的任务撞上轮数上限。
-    if policy.can_continue && crate::agent::interjection::reserve(state, task_id) {
-        return TextReplyOutcome::Continue;
-    }
-
-    // (b) 结束前再看一眼计划：还有非终态项就先把模型叫回来收尾。
-    if !policy.is_notice_turn {
-        if let Some(reminder) = plan_finish_reminder(state, task_id) {
-            log::info!(
-                "Agent {} plan has unfinished items; asking the model to wrap up",
-                task_id
-            );
-            // 落库再进消息链：与作业结算通知同一条生命周期。
-            if let Some(db_id) = persister.save_msg("user", &reminder, None, None) {
-                let mut m = LlmMessage::user(reminder);
-                m.db_id = Some(db_id);
-                messages.push(m);
-            } else {
-                messages.push(LlmMessage::user(reminder));
-            }
-            return TextReplyOutcome::Continue;
-        }
-    }
-
-    // (c) 收尾兜底：取消的任务不得走 Done/Completed 路径。
-    if is_task_cancelled(state, task_id) {
-        log::info!("Agent {} cancelled at finish guard, exiting", task_id);
-        return TextReplyOutcome::Stop(LoopOutcome::Cancelled);
-    }
-    TextReplyOutcome::Stop(match hand_back {
-        Some(hand_back) => LoopOutcome::HandedBack {
-            tool_call_id: hand_back.tool_call_id.clone(),
-            report: final_text,
-        },
-        None => LoopOutcome::Completed(final_text),
-    })
 }
 
 /// 将带 tool_calls 的 assistant 消息持久化并写入 history（原 `run_agent_loop`

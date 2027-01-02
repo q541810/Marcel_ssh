@@ -399,7 +399,9 @@ impl PluginHooks {
         change: Option<&ToolChange>,
     ) -> Result<(), String> {
         let Some(change) = change else {
-            return self.before_tool(call).await;
+            self.before_tool(call).await?;
+            self.approve_engine_dispatch(call);
+            return Ok(());
         };
         self.verify_tool_change(registry, &change.original, call)
             .await?;
