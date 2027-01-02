@@ -152,6 +152,42 @@ describe.each([false, true])('本机插件任务与诊断（手机 %s）', (mobi
     expect(calls('plugin_run')).toEqual([]);
   });
 
+  it('2.16 只按宿主资源目录展示自管凭据和响应头的条件，刷新旧目录后保留按需联网', async () => {
+    const network = {
+      step: 'network', permission: 'network.request', approvalBy: ['origin', 'method'], duration: ['once', 'session'],
+      useAccount: false, modelRoute: '$network', modelRequires: ['model.provider', 'network.request'],
+    };
+    report.catalog = {
+      ...report.catalog, platform: mobile ? 'android' : 'windows', apiVersion: '2.16.0',
+      permissions: ['credentials.local', 'network.request', 'network.responseHeaders'],
+      resources: {
+        network,
+        credentials: {
+          step: 'credential', permission: 'credentials.local', defaultScope: 'plugin', accountScope: 'account',
+          accountRequires: ['account.use'],
+        },
+        responseHeaders: {
+          step: 'network', field: 'responseHeaders', permission: 'network.responseHeaders',
+          requiresResource: 'network', requires: ['network.request'], explicitNames: true, modelRequest: false,
+        },
+      },
+    };
+    await render(mobile);
+    await click('任务与诊断');
+    expect(body()).toContain('自管凭据 credentials · credential 步骤需授权 credentials.local');
+    expect(body()).toContain('默认范围 plugin；使用 account 范围还须选中账号并授权 account.use');
+    expect(body()).toContain('读取响应头 network.responseHeaders · 须同时声明 network 资源并授权 network.request');
+    expect(body()).toContain('在 network 步骤的 responseHeaders 中逐项指定头名');
+    expect(body()).toContain('模型最终请求不支持');
+
+    report.catalog = { ...report.catalog, resources: { network } };
+    await click('刷新诊断');
+    expect(body()).not.toMatch(/自管凭据|读取响应头|逐项指定头名/);
+    expect(body()).toContain('network.request 只允许申请');
+    expect(body()).toContain('$network · 必需权限 model.provider、network.request');
+    expect(calls('plugin_run')).toEqual([]);
+  });
+
   it('区分托管路由标识与网络权限，旧目录不展示托管能力', async () => {
     report.catalog.jobs.service = {
       start: ['auto', 'onDemand', 'manual'], restore: true, background: true,

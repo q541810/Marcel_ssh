@@ -47,6 +47,13 @@ export interface PluginDiagnostics {
         step: string; permission: string; approvalBy: string[]; duration: string[]; useAccount: boolean;
         modelRoute: string; modelRequires: string[];
       };
+      credentials?: {
+        step: string; permission: string; defaultScope: string; accountScope: string; accountRequires: string[];
+      };
+      responseHeaders?: {
+        step: string; field: string; permission: string; requiresResource: string; requires: string[];
+        explicitNames: boolean; modelRequest: boolean;
+      };
     };
     permissions: string[];
     providers: string[];

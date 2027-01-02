@@ -4,25 +4,21 @@ import Button from '@/components/ui/Button';
 import { parseAppError } from '@/lib/errors';
 import { hasExchange } from '@/lib/pluginExchange';
 import { canParticipate } from '@/lib/pluginProfiles';
-import { NETWORK_REQUEST } from '@/lib/pluginResources';
 import { filterServiceGrants, serviceGrants } from '@/lib/pluginServiceGrants';
 import { uiPermission } from '@/lib/pluginUi';
 import {
   activePluginAccount,
   canConfigureServices,
   changePlugin,
-  CODE_EXECUTE,
   configurePlugin,
-  engineTextAccess,
   grantedRoutes,
-  hasTaskEngine,
   isModelPluginEnabled,
   listPlugins,
   loginPlugin,
   MODEL_KEY_UNAVAILABLE,
   pluginAccountIssue,
-  pluginResourceIssue,
-  supportsPluginResource,
+  pluginPermissionIssue,
+  supportsPluginGrant,
   pluginActionOptions,
   pluginKeyPattern,
   publishPluginList,
@@ -346,20 +342,15 @@ function PluginEditor({
   const host = pluginHostPermissions(ui);
   const canGrantUi = (key: string) => key.startsWith('ui:') ? ui.get(key)?.supported === true
     : (!key.startsWith('host:') && !key.startsWith('state:')) || host.get(key)?.supported === true;
-  const resourceIssue = pluginResourceIssue(manifest);
+  const permissionIssue = pluginPermissionIssue(manifest);
   const missingRequiredUi = manifest.permissions.required.some((key) => !canGrantUi(key));
-  const missingRequiredEngine = manifest.permissions.required.some((id) => engineTextAccess.has(id)) &&
-    !hasTaskEngine(manifest, manifest.permissions.required);
   const services = serviceGrants(manifest, editing ? current.dynamicPermissions : undefined, platform);
   const { required } = manifest.permissions;
   const missingRequiredServices = filterServiceGrants(services, required).length !== required.length;
-  const missingRequired = !!resourceIssue || missingRequiredUi || missingRequiredEngine || missingRequiredServices;
+  const missingRequired = !!permissionIssue || missingRequiredUi || missingRequiredServices;
   const chosen = rollback ? previousDraft : draft;
-  const engine = hasTaskEngine(manifest, chosen);
-  const grants = filterServiceGrants(services, chosen.filter((id) => {
-    if (id === CODE_EXECUTE || id === NETWORK_REQUEST) return supportsPluginResource(manifest, id);
-    return canGrantUi(id) && (engine || !engineTextAccess.has(id));
-  }));
+  const grants = filterServiceGrants(services, chosen.filter((id) =>
+    canGrantUi(id) && supportsPluginGrant(manifest, id, chosen)));
   // 原包保存权限会保留账号。已有凭据可发送到新的服务时，单独列出新增的接收方。
   const addedRoutes = current && hasAccounts ? grantedRoutes(manifest, grants)
     .filter((route) => route.useAccount && !current.grants.includes(routePermission(route))) : [];
@@ -678,15 +669,10 @@ function PluginEditor({
                   }}
                 />
               )}
-              {canConfigure && resourceIssue && <p role="alert" className="text-meta text-red-500">{resourceIssue}</p>}
+              {canConfigure && permissionIssue && <p role="alert" className="text-meta text-red-500">{permissionIssue}</p>}
               {canConfigure && missingRequiredUi && (
                 <p role="alert" className="text-meta text-red-500">
                   本机不支持这个版本必需的界面扩展，请选择兼容的插件版本。
-                </p>
-              )}
-              {canConfigure && missingRequiredEngine && (
-                <p role="alert" className="text-meta text-red-500">
-                  此版本要求任务引擎读取正文，却未将「接管任务流程」列为必需权限。请选择兼容的插件版本。
                 </p>
               )}
               {canConfigure && missingRequiredServices && (

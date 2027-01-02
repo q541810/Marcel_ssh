@@ -6,6 +6,19 @@ import operations from './pluginServiceOperations.json';
 import { subscribeTauriEvent, waitForTauriSubscription } from './tauriEvent';
 
 export type ServiceOperation = keyof typeof operations;
+export type ConversationService = Extract<ServiceOperation, `objects.${string}` | 'task.context'>;
+
+/** 只由业务入口申请；不加入插件界面按钮的操作目录。 */
+export function isConversationService(operation: ServiceOperation): operation is ConversationService {
+  return operation.startsWith('objects.') || operation === 'task.context';
+}
+
+export function needsBoundConversation(operation: ServiceOperation, source?: string | null) {
+  if (source != null) return true;
+  return operations[operation].target === 'conversation' && operation !== 'chat.create' &&
+    operation !== 'objects.list' && operation !== 'objects.open' && operation !== 'objects.create';
+}
+
 export const serviceEntryPrefix = '@invoke:';
 export const serviceLabels = Object.fromEntries(
   Object.entries(operations).map(([operation, spec]) => [operation, spec.label]),
@@ -115,6 +128,13 @@ export function watchServiceRequests(
 
 export const requestServicePermit = (ticket: string, scope: string) =>
   invoke<string>('plugin_service_permit', { ticket, scope });
+
+export function setPluginTaskContext(request: {
+  permit: string; id: string; revision: string; entry: string;
+  sessionId: string; connectionId: string; conversationId: string; input: string;
+}) {
+  return invoke<string>('plugin_task_context', { request });
+}
 
 /** null 仅核对现有授权。允许上限包含本次，实际扣减与生存期由宿主管理。 */
 export const serviceModelBudget = (ticket: string, selection: string, limit: number | null) =>

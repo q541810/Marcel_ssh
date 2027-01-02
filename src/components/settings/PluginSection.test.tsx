@@ -1300,7 +1300,7 @@ describe('本机插件设置', () => {
     vi.stubEnv('TAURI_ENV_PLATFORM', mobile ? 'android' : 'windows');
     const operations = Object.keys(serviceOperations);
     const next: PluginManifest = {
-      ...manifest, api: '^2.8',
+      ...manifest, api: '^2.16',
       services: { routes: [], settings: [], hostOperations: operations },
       ui: [{
         id: 'ask', label: '问模型', slot: 'agent.input.right',
@@ -1308,8 +1308,10 @@ describe('本机插件设置', () => {
       }],
       permissions: { required: ['ui:ask'], optional: ['host:model.ask', ...operations.map((op) => `invoke:${op}`)] },
     };
-    const selected = ['ui:ask', 'host:model.ask', 'invoke:model.ask', 'invoke:terminal.inspect'];
-    const remaining = ['ui:ask', 'host:model.ask', 'invoke:terminal.inspect'];
+    const conversation = ['objects.current', 'objects.list', 'objects.open', 'objects.create', 'task.context'] as const;
+    const invocations = conversation.map((op) => `invoke:${op}`);
+    const selected = ['ui:ask', 'host:model.ask', 'invoke:model.ask', 'invoke:terminal.inspect', ...invocations];
+    const remaining = ['ui:ask', 'host:model.ask', 'invoke:terminal.inspect', ...invocations.slice(0, -1)];
     const installed = { ...plugin, manifest: next, services: { accounts: [], activeAccount: null, settings: {}, hasData: false } };
     pick.mockResolvedValueOnce('service.zip');
     ipc.mockResolvedValueOnce([])
@@ -1322,6 +1324,8 @@ describe('本机插件设置', () => {
     for (const text of [
       '每次仍需你核对目标并确认', '可能产生费用', '记忆会交给插件', '命令须通过风险检查',
       '另行确认要分享的指标', '消耗额度', '文件名可能包含敏感信息',
+      '引用 {kind,id} 仅用于标识对象，不代表访问授权', '标题和引用', '工作目录和附加文字',
+      '只影响当前会话中同一连接上的后续任务', '不改变正在运行的任务',
     ]) expect(dialog.textContent).toContain(text);
     const toggle = (label: string) => document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="${label}"]`)!;
     for (const { label } of Object.values(serviceOperations)) {
@@ -1333,16 +1337,23 @@ describe('本机插件设置', () => {
     await act(async () => toggle(manual).click());
     expect(toggle(ask).getAttribute('aria-checked')).toBe('false');
     for (const label of [ask, inspect]) await act(async () => toggle(label).click());
+    for (const op of conversation) {
+      const { label, target } = serviceOperations[op];
+      expect(target).toBe('conversation');
+      expect(toggle('应用操作 · ' + label)).toBeNull();
+      await act(async () => toggle('主动申请 · ' + label).click());
+    }
     await click('安装并启用');
     expect(ipc).toHaveBeenLastCalledWith('plugin_install', expect.objectContaining({ grants: selected }));
-    expect(host.textContent).toContain(`主动申请 · 已授权 2/${operations.length}`);
+    expect(host.textContent).toContain(`主动申请 · 已授权 ${2 + conversation.length}/${operations.length}`);
     await click('管理');
     await act(async () => toggle(ask).click());
+    await act(async () => toggle('主动申请 · ' + serviceOperations['task.context'].label).click());
     expect(toggle(manual).getAttribute('aria-checked')).toBe('true');
     expect(toggle(inspect).getAttribute('aria-checked')).toBe('true');
     await click('保存权限');
     expect(ipc).toHaveBeenLastCalledWith('plugin_change', expect.objectContaining({ change: 'permissions', grants: remaining }));
-    expect(host.textContent).toContain(`主动申请 · 已授权 1/${operations.length}`);
+    expect(host.textContent).toContain(`主动申请 · 已授权 ${conversation.length}/${operations.length}`);
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_change']);
   });
 
@@ -1718,8 +1729,10 @@ describe('本机插件设置', () => {
   it.each([false, true])('按需模型可选不等于已获准发往任何地址（手机 %s）', async (mobile) => {
     const multi = multiModelPlugin();
     multi.manifest.modelProvider = null;
+    multi.manifest.api = '^2.16';
     multi.manifest.services!.modelProviders![0].route = '$network';
-    multi.manifest.services!.resources = ['network'];
+    multi.manifest.services!.resources = ['credentials', 'responseHeaders', 'network'];
+    multi.manifest.permissions.optional.push('credentials.local', 'network.responseHeaders');
     multi.manifest.permissions.required.push('network.request');
     multi.grants.push('network.request');
     const { mockIPC } = await import('@tauri-apps/api/mocks');

@@ -5,12 +5,12 @@ import { systemPanelKey } from '@/components/terminal/useSystemPanelSnapshot';
 import { terminalServiceActions } from '@/components/terminal/useTerminalPluginHost';
 import { isDebugSession } from '@/lib/debugServer';
 import { newId } from '@/lib/llmRegistry';
-import type { PluginHost } from '@/lib/pluginHost';
+import type { HostRequest, PluginHost } from '@/lib/pluginHost';
 import operations from '@/lib/pluginServiceOperations.json';
-import type { ServiceOperation } from '@/lib/pluginServices';
+import { isConversationService, needsBoundConversation, type ServiceOperation } from '@/lib/pluginServices';
 import { formatSessionAddress } from '@/lib/privacy';
 import { getJobSessionLabel } from '@/lib/taskCenterLabels';
-import type { Session } from '@/lib/types';
+import type { AgentConversation, Session } from '@/lib/types';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { createMainConversation } from '@/stores/conversationModels';
 import { useConversationStore } from '@/stores/conversationStore';
@@ -33,31 +33,41 @@ interface Live {
   cancel: () => void;
 }
 
+// 两种创建回执不同，选模、建库和只刷新列表的行为必须一致。
+export async function createPluginConversation(
+  sessionId: string, connectionId: string, current: () => void, { input, signal, verify }: HostRequest,
+) {
+  if (input) throw new Error('创建空白对话不接受额外参数。');
+  await verify();
+  const { id } = await createMainConversation(sessionId, connectionId, undefined, { signal, current, verify });
+  if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+  current();
+  try {
+    await useConversationStore.getState().loadConnectionConversations(connectionId, () => false);
+  } catch {
+    return { id, refreshed: false };
+  }
+  return { id, refreshed: true };
+}
+
 function createChat(sessionId: string, connectionId: string, current: () => void): PluginHost['actions'] {
   return {
-    async 'chat.create'({ input, signal, verify }) {
-      if (input) throw new Error('创建空白对话不接受额外参数。');
-      await verify();
-      // 只把新对话放入列表。选模和建库均沿用本次请求的取消信号、授权与目标。
-      await createMainConversation(sessionId, connectionId, undefined, { signal, current, verify });
-      if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-      current();
-      try {
-        await useConversationStore.getState().loadConnectionConversations(connectionId, () => false);
-      } catch {
-        return '已创建空白对话，请刷新对话列表查看';
-      }
-      return '已创建空白对话';
+    async 'chat.create'(request) {
+      const { refreshed } = await createPluginConversation(sessionId, connectionId, current, request);
+      return refreshed ? '已创建空白对话' : '已创建空白对话，请刷新对话列表查看';
     },
   };
+}
+
+export function isMainConversation(chat: AgentConversation, connectionId: string) {
+  return !!chat.id && chat.connectionId === connectionId && !chat.parentConversationId && !chat.archivedAt;
 }
 
 function boundConversation(session: Session) {
   const { activeConversationBySession, conversations } = useConversationStore.getState();
   const id = activeConversationBySession[session.id];
   const chat = id && conversations[id];
-  if (!chat || chat.id !== id || chat.parentConversationId || chat.archivedAt ||
-      chat.connectionId !== session.configId) return;
+  if (!chat || chat.id !== id || !session.configId || !isMainConversation(chat, session.configId)) return;
   return chat;
 }
 
@@ -83,7 +93,9 @@ function watchTargets(
 ) {
   const kind = operations[operation]?.target;
   const isFile = kind === 'file';
-  const needsChat = (kind === 'conversation' && operation !== 'chat.create') || conversationId != null;
+  const needsChat = needsBoundConversation(operation, conversationId);
+  // 未绑定时也能列出、打开和创建对话，但核对期间发生的换绑仍须撤回原候选。
+  const trackChat = needsChat || isConversationService(operation);
   let live = new Map<string, Live>();
 
   function update() {
@@ -97,13 +109,16 @@ function watchTargets(
       const sessionId = session.id;
       const connectionId = session.configId;
       if (session.status !== 'connected' || isDebugSession(sessionId)) return;
-      const chat = needsChat ? boundConversation(session) : undefined;
+      if (operation === 'task.context' && session.linuxId) return;
+      const chat = trackChat ? boundConversation(session) : undefined;
+      const binding = trackChat ? useConversationStore.getState().activeConversationBySession[sessionId] : undefined;
       if (needsChat && (!chat || (conversationId != null && chat.id !== conversationId))) return;
       if (kind === 'conversation' && !connectionId) return;
       const model = operation === 'model.ask' && chat ? pluginModelTarget(chat.id) : undefined;
       const sessionKey = systemPanelKey(session);
       const key = JSON.stringify([
-        sessionKey, connectionId, session.linuxId, session.sshTarget, chat?.id, privacyMode, file?.host.key, model?.key,
+        sessionKey, connectionId, session.linuxId, session.sshTarget, binding, chat?.id, privacyMode, file?.host.key, model?.key,
+        isConversationService(operation) && chat?.title,
       ]);
       const existing = live.get(key);
       if (existing && !existing.target.host.signal?.aborted) {
@@ -115,7 +130,7 @@ function watchTargets(
       const address = formatSessionAddress(session, privacyMode);
       const name = getJobSessionLabel({ sessions, connections, privacyMode }, sessionId);
       const label = [name, name !== address && address, file?.label,
-        kind === 'conversation' && operation !== 'chat.create' && (chat?.title || '新对话'),
+        kind === 'conversation' && operation !== 'chat.create' && chat && (chat.title || '新对话'),
         model?.label,
       ].filter(Boolean).join(' · ');
       const current = () => {
@@ -135,10 +150,10 @@ function watchTargets(
           key: id, scopeId: sessionId, signal, target: label, guard,
           actions: terminalServiceActions(prompts, sessionId, privacyMode),
         };
-      } else if (operation === 'chat.create' && connectionId) {
+      } else if ((operation === 'chat.create' || isConversationService(operation)) && connectionId) {
         host = {
           key: id, scopeId: chat?.id ?? sessionId, signal, target: label, guard,
-          actions: createChat(sessionId, connectionId, current),
+          actions: operation === 'chat.create' ? createChat(sessionId, connectionId, current) : {},
         };
       } else if (kind === 'conversation' && connectionId && chat) {
         host = pluginConversationHost({ sessionId, connectionId, conversationId: chat.id, signal }, current);
@@ -170,7 +185,7 @@ function watchTargets(
           (operation === 'model.ask' && now.settings.llmRegistry !== before.settings.llmRegistry)) update();
     }),
   ];
-  if (needsChat) off.push(useConversationStore.subscribe((now, before) => {
+  if (trackChat) off.push(useConversationStore.subscribe((now, before) => {
     if (now.activeConversationBySession !== before.activeConversationBySession ||
         now.conversations !== before.conversations) update();
   }));

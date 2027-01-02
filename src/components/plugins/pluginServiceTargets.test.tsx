@@ -3,7 +3,10 @@ import { act, StrictMode, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSftpPluginHost } from '@/components/sftp/useSftpPluginHost';
+import { OPEN_AGENT_PANEL_EVENT } from '@/lib/agentPanelNav';
 import { createChannel, createModel } from '@/lib/llmRegistry';
+import { MOBILE_SWITCH_TAB_EVENT } from '@/lib/mobileTabs';
+import { supportsHostOperationAt } from '@/lib/pluginHost';
 import type { HostRequest } from '@/lib/pluginHost';
 import type { ServiceOperation } from '@/lib/pluginServices';
 import { resetEventChannelsForTest } from '@/lib/tauriEvent';
@@ -109,6 +112,334 @@ afterEach(() => {
   useSettingsStore.setState(useSettingsStore.getInitialState(), true);
   useTaskStore.setState(useTaskStore.getInitialState(), true);
   useAgentQueueStore.setState(useAgentQueueStore.getInitialState(), true);
+});
+
+function bindLocalLinux() {
+  const configId = 'linux:env';
+  useSessionStore.setState({ sessions: {
+    one: first, two: { ...second, configId, linuxId: 'env', sshTarget: undefined },
+  } });
+  useConversationStore.setState({ conversations: { A: chat, B: { ...other, connectionId: configId } } });
+}
+
+const calls = (name: string) => ipc.mock.calls.filter(([command]) => command === name).map(([, data]) => data);
+const connection = { kind: 'connection', id: 'saved' };
+const conversation = (id: string) => ({ kind: 'conversation', id });
+const destination = { ...chat, id: 'C', title: '另一个真实对话' };
+const openInput = JSON.stringify({ conversation: conversation('C') });
+const account = { pluginId: 'example', revision: 'r1', pluginName: '助手', ticket: 't1', source: '手动操作' };
+const reply = (result: unknown) => ({ ticket: account.ticket, result: result === null ? null : JSON.stringify(result) });
+function waiting<T>() {
+  let release!: (v: T) => void;
+  const promise = new Promise<T>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+// 保留双端真实请求队列、宿主确认层、目标订阅和切换管理器；只替代外部事件和 IPC。
+async function service(
+  mobile: boolean, operation: ServiceOperation, input = '', conversationId: string | null = 'B',
+  hooks: Record<string, () => unknown> = {},
+) {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  const pending = [{ ...account, operation, input, conversationId }];
+  ipc.mockImplementation(async (command) => {
+    if (hooks[command]) return hooks[command]();
+    switch (command) {
+      case 'plugin_ui_list': return [];
+      case 'plugin_service_requests': return [...pending];
+      case 'plugin_service_permit': return 'private-permit';
+      case 'plugin_ui_check_host': return;
+      case 'plugin_service_reply': pending.pop(); return;
+      case 'agent_get_conversation': return destination;
+      case 'agent_load_active_messages': return { messages: [], hasEarlier: false, activeTruncated: false };
+      case 'agent_load_plans_by_conversation': return [];
+      case 'agent_create_conversation': return destination.id;
+      case 'agent_list_conversations_by_connection': return [chat, other, destination];
+      case 'plugin_task_context': return '{"ack":true}';
+      default: throw new Error('未预期的操作 ' + command);
+    }
+  });
+  await act(async () => {
+    root.render(<PluginUiProvider mobile={mobile}>{null}</PluginUiProvider>);
+    await import('./PluginServiceRequests');
+    if (mobile) {
+      await import('@/mobile/ui/MobileSheet');
+      if (operation === 'objects.open') await import('@/mobile/mobileSessions');
+    }
+  });
+}
+
+it('业务操作不能由普通插件界面按钮声明', () => {
+  for (const op of ['objects.current', 'objects.list', 'objects.open', 'objects.create', 'task.context']) {
+    expect(supportsHostOperationAt('agent.input.left', op as Parameters<typeof supportsHostOperationAt>[1])).toBe(false);
+  }
+});
+
+it('只有任务上下文排除本机 Linux，其他业务操作仍能选择该会话', () => {
+  bindLocalLinux();
+  show('task.context');
+  expect(targets.map((target) => target.sessionId)).toEqual(['one']);
+  for (const op of ['objects.current', 'objects.list', 'objects.create', 'objects.open'] as const) {
+    show(op);
+    expect(targets.map((target) => target.sessionId)).toEqual(['one', 'two']);
+  }
+});
+
+describe.each([false, true])('双端业务入口（手机 %s）', (mobile) => {
+  it('从重名候选明确选择目标，隐私模式下只分享所选主任务的引用', async () => {
+    useConversationStore.setState({ conversations: { A: chat, B: { ...other, title: chat.title } } });
+    useSettingsStore.setState(({ settings }) => ({ settings: { ...settings, privacyMode: true } }));
+    const task = {
+      id: 'main', sessionId: 'two', conversationId: 'B', mode: 'agent' as const, status: 'executing' as const,
+      prompt: '私密任务', createdAt: time,
+    };
+    useTaskStore.setState({ tasks: {
+      child: { ...task, id: 'child', parentTaskId: 'main' },
+      unrelated: { ...task, id: 'unrelated', sessionId: 'one' },
+      done: { ...task, id: 'done', status: 'completed' }, main: task,
+    } });
+    await service(mobile, 'objects.current', '', null);
+    await click('选择目标');
+    expect(document.body.textContent).not.toMatch(/mock.invalid|私密任务|private-permit/);
+    expect(calls('plugin_service_permit')).toEqual([]);
+    await click('会话 2');
+    expect(document.body.textContent).toContain('会话 2');
+    expect(calls('plugin_service_reply')).toEqual([]);
+    await click('允许一次');
+    expect(calls('plugin_service_permit')).toEqual([{ ticket: 't1', scope: 'B' }]);
+    expect(calls('plugin_ui_check_host')).toHaveLength(2);
+    expect(calls('plugin_service_reply')).toEqual([
+      reply({ connection, conversation: conversation('B'), task: { kind: 'task', id: 'main' } }),
+    ]);
+  });
+
+  it('没有在忙主任务时返回 null，来源对话只可选择原会话', async () => {
+    await service(mobile, 'objects.current');
+    await click('核对操作');
+    expect(document.body.textContent).toContain('二号对话');
+    await click('允许一次');
+    expect(calls('plugin_service_reply')).toEqual([reply({ connection, conversation: conversation('B'), task: null })]);
+  });
+
+  it('未绑对话也能分页；批准后读最新的可用主对话，不返回消息和多余字段', async () => {
+    useConversationStore.setState({ activeConversationBySession: { one: 'A' } });
+    const available = [
+      chat, { ...chat, id: 'hidden', archivedAt: time }, { ...chat, id: 'child', parentConversationId: 'A' },
+      { ...chat, id: 'elsewhere', connectionId: 'elsewhere' }, other,
+      { ...destination, preview: '消息正文', modelId: '模型标识' }, { ...destination, id: 'D' },
+    ];
+    await service(mobile, 'objects.list', '{"offset":1,"limit":1}', null, {
+      agent_list_conversations_by_connection: () => available,
+    });
+    await click('选择目标');
+    const labels = [...document.querySelectorAll('[data-plugin-host-prompt] button')];
+    const empty = labels.find((item) => item.textContent?.includes('mock.invalid') && !item.textContent.includes('一号对话'));
+    expect(empty).toBeDefined();
+    await act(async () => { (empty as HTMLButtonElement).click(); });
+    expect(document.body.textContent).toContain('最多分享 1 条');
+    expect(calls('agent_list_conversations_by_connection')).toEqual([]);
+    await click('允许一次');
+    expect(calls('plugin_service_permit')).toEqual([{ ticket: 't1', scope: 'two' }]);
+    expect(calls('agent_list_conversations_by_connection')).toEqual([{ connectionId: 'saved', withPreview: false }]);
+    expect(calls('plugin_service_reply')).toEqual([
+      reply({ connection, items: [{ conversation: conversation('C'), title: destination.title }], nextOffset: 2 }),
+    ]);
+    expect(useConversationStore.getState().activeConversationId).toBe('A');
+  });
+
+  it('先展示目标对话的真实信息，确认后切换到所选会话并对原许可复核', async () => {
+    const opened = vi.fn();
+    const event = mobile ? MOBILE_SWITCH_TAB_EVENT : OPEN_AGENT_PANEL_EVENT;
+    window.addEventListener(event, opened);
+    const final = waiting<void>();
+    let checks = 0;
+    try {
+      await service(mobile, 'objects.open', openInput, 'B', {
+        plugin_ui_check_host: () => ++checks === 3 ? final.promise : undefined,
+      });
+      await click('核对操作');
+      expect(document.body.textContent).toContain(destination.title);
+      expect(document.body.textContent).toContain(destination.createdAt);
+      expect(document.body.textContent).not.toContain('private-permit');
+      expect(calls('agent_load_active_messages')).toEqual([]);
+      expect(useSessionStore.getState().activeSessionId).toBe('one');
+      await click('允许一次');
+      expect(calls('agent_load_active_messages')).toHaveLength(1);
+      expect(calls('agent_get_conversation')).toEqual([{ conversationId: 'C' }, { conversationId: 'C' }]);
+      expect(useSessionStore.getState().activeSessionId).toBe('two');
+      expect(useConversationStore.getState().activeConversationBySession).toEqual({ one: 'A', two: 'C' });
+      expect(useConversationStore.getState().activeConversationId).toBe('C');
+      expect(opened).toHaveBeenCalledOnce();
+      expect(opened.mock.calls[0][0].detail).toEqual(mobile ? { tab: 'agent' } : { leaveSettings: true });
+      expect(calls('plugin_service_reply')).toEqual([]);
+      await act(async () => { final.release(); });
+      expect(calls('plugin_ui_check_host')).toEqual(Array(3).fill({
+        id: 'example', revision: 'r1', entry: '@invoke:t1', operation: 'objects.open', permit: 'private-permit', scope: 'B',
+      }));
+      expect(calls('plugin_service_reply')).toEqual([reply({ connection, conversation: conversation('C') })]);
+    } finally {
+      window.removeEventListener(event, opened);
+    }
+  });
+
+  it('主机尚未绑定时也能创建；注册新对话但不更改当前会话和绑定', async () => {
+    useSessionStore.setState({ sessions: { one: first } });
+    useConversationStore.setState({ activeConversationId: null, activeConversationBySession: {} });
+    await service(mobile, 'objects.create', '', null);
+    await click('核对操作');
+    expect(calls('agent_create_conversation')).toEqual([]);
+    await click('允许一次');
+    expect(calls('agent_create_conversation')).toEqual([expect.objectContaining({ sessionId: 'one' })]);
+    expect(useConversationStore.getState().conversations.C).toEqual(destination);
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({});
+    expect(useConversationStore.getState().activeConversationId).toBeNull();
+    expect(calls('plugin_service_reply')).toEqual([reply({ connection, conversation: conversation('C') })]);
+  });
+
+  it('来源是本机 Linux 时提示需要远程终端，不改用其他会话审批任务上下文', async () => {
+    bindLocalLinux();
+    await service(mobile, 'task.context', '{"directory":"/work"}');
+    expect(document.body.textContent).toContain('已连接的远程终端');
+    expect(document.body.textContent).not.toMatch(/核对操作|选择目标/);
+    expect(calls('plugin_service_permit')).toEqual([]);
+    expect(calls('plugin_task_context')).toEqual([]);
+  });
+
+  it('审批展示解码后的完整目录和上下文，提交保留输入字节与来源票据', async () => {
+    const context = `第一行\n${'较长文本'.repeat(450)}\n完整末尾`;
+    const input = ' { "context": ' + JSON.stringify(context) + ', "directory": "\\u002fwork\\u002f项目" } ';
+    await service(mobile, 'task.context', input);
+    await click('核对操作');
+    const text = document.querySelector('[data-plugin-host-prompt] pre')?.textContent;
+    expect(text).toContain('/work/项目');
+    expect(text).toContain(context);
+    expect(document.body.textContent).toContain('后续启动的任务');
+    expect(document.body.textContent).toContain('替换或清除后，使用旧设置的任务会在下次复核时停止');
+    expect(calls('plugin_task_context')).toEqual([]);
+    await click('允许一次');
+    expect(calls('plugin_task_context')).toEqual([{ request: {
+      permit: 'private-permit', id: 'example', revision: 'r1', entry: '@invoke:t1',
+      sessionId: 'two', connectionId: 'saved', conversationId: 'B', input,
+    } }]);
+    expect(calls('plugin_service_reply')).toEqual([reply({ ack: true })]);
+  });
+
+  it('清除也必须逐次批准；取消不提交，不把宿主信息交给插件', async () => {
+    await service(mobile, 'task.context', '{"clear":true}');
+    await click('核对操作');
+    expect(document.body.textContent).toContain('清除此会话');
+    expect(document.body.textContent).toContain('替换或清除后，使用旧设置的任务会在下次复核时停止');
+    await click('取消');
+    expect(calls('plugin_task_context')).toEqual([]);
+    expect(calls('plugin_service_reply')).toEqual([reply(null)]);
+  });
+});
+
+describe('业务请求过期与输入边界', () => {
+  it.each([
+    ['objects.current', '{}'], ['objects.create', '指定标题'], ['objects.list', '{"limit":101}'],
+    ['objects.list', '{"offset":-1}'], ['objects.list', '{"limit":0}'], ['objects.list', '{"offset":0.5}'],
+    ['objects.open', '{"conversation":{"kind":"task","id":"C"}}'],
+    ['objects.open', '{"conversation":{"kind":"conversation","id":"C","title":"伪造"}}'],
+    ['task.context', '{"directory":"./project"}'], ['task.context', '{"clear":true,"context":"不允许"}'],
+    ['task.context', '[]'], ['task.context', '{}'], ['task.context', '{"context":false}'],
+    ['task.context', JSON.stringify({ directory: '/work/\t' })],
+  ] as const)('无效参数 %s %s 不进入确认和执行', async (operation, input) => {
+    await service(false, operation, input);
+    await click('核对操作');
+    expect(calls('plugin_service_reply')).toEqual([reply(null)]);
+    expect(ipc.mock.calls.some(([cmd]) => cmd.startsWith('agent_') || cmd === 'plugin_task_context')).toBe(false);
+  });
+
+  it.each(['objects.current', 'objects.list', 'objects.open', 'objects.create', 'task.context'] as const)(
+    '来源失效时 %s 不能回退到同一主机的另一标签', async (operation) => {
+      show(operation, 'B');
+      const original = targets[0];
+      expect(original.sessionId).toBe('two');
+      act(() => useConversationStore.setState({ activeConversationBySession: { one: 'A', two: 'C' } }));
+      expect(original.host.signal?.aborted).toBe(true);
+      expect(targets).toEqual([]);
+    },
+  );
+
+  it.each([
+    { connectionId: 'other-connection' }, { archivedAt: time }, { parentConversationId: 'A' }, { id: 'wrong' },
+  ])('拒绝非目标连接的可用主对话 %j', async (changes) => {
+    await service(false, 'objects.open', openInput, 'B', { agent_get_conversation: () => ({ ...destination, ...changes }) });
+    await click('核对操作');
+    expect(document.body.textContent).not.toContain(destination.title);
+    expect(calls('plugin_service_reply')).toEqual([reply(null)]);
+    expect(calls('agent_load_active_messages')).toEqual([]);
+  });
+
+  it.each(['取消', '另一标签占用', '已改名', '已归档', '已撤权', '被覆盖', '重连'])(
+    '加载历史期间%s，不得切换或返回引用', async (change) => {
+      const loaded = waiting<unknown>();
+      let reads = 0;
+      let checks = 0;
+      await service(false, 'objects.open', openInput, 'B', {
+        agent_get_conversation: () => {
+          if (++reads === 1) return destination;
+          if (change === '已改名') return { ...destination, title: '另一个标题' };
+          if (change === '已归档') return { ...destination, archivedAt: time };
+          return destination;
+        },
+        agent_load_active_messages: () => loaded.promise,
+        plugin_ui_check_host: () => { if (++checks === 2 && change === '已撤权') throw new Error('已撤权'); },
+      });
+      await click('核对操作');
+      await click('允许一次');
+      if (change === '取消') await click('停止等待');
+      if (change === '另一标签占用') act(() => useConversationStore.setState({ activeConversationBySession: { one: 'C', two: 'B' } }));
+      if (change === '重连') act(() => useSessionStore.setState({ sessions: { one: first, two: { ...second, connectionEpoch: 2 } } }));
+      if (change === '被覆盖') act(() => useConversationStore.setState({ activeConversationBySession: { one: 'A', two: 'D' } }));
+      await act(async () => { loaded.release({ messages: [] }); });
+      expect(useConversationStore.getState().activeConversationId).toBe('A');
+      expect(useConversationStore.getState().activeConversationBySession.two).toBe(change === '被覆盖' ? 'D' : 'B');
+      expect(calls('plugin_service_reply')).toEqual([reply(null)]);
+    },
+  );
+
+  it('切换完成后再次换绑，最终复核仍阻止旧回执交付', async () => {
+    const final = waiting<void>();
+    let checks = 0;
+    await service(false, 'objects.open', openInput, 'B', {
+      plugin_ui_check_host: () => ++checks === 3 ? final.promise : undefined,
+    });
+    await click('核对操作');
+    await click('允许一次');
+    expect(useConversationStore.getState().activeConversationBySession.two).toBe('C');
+    await act(async () => {
+      useConversationStore.setState({ activeConversationBySession: { one: 'A', two: 'D' } });
+      final.release();
+    });
+    expect(calls('plugin_service_reply')).toEqual([reply(null)]);
+  });
+
+  it('默认读取首页，末页不再提供偏移量，列表不改变原有绑定', async () => {
+    await service(false, 'objects.list');
+    await click('核对操作');
+    expect(document.body.textContent).toContain('最多分享 20 条');
+    await click('允许一次');
+    expect(calls('plugin_service_reply')).toEqual([reply({
+      connection, items: [other, destination].map(({ id, title }) => ({ conversation: conversation(id), title })), nextOffset: null,
+    })]);
+    expect(useConversationStore.getState().activeConversationBySession).toEqual({ one: 'A', two: 'B' });
+  });
+
+  it('已有批准不抵消旧目标失效，迟到的上下文回执不交付', async () => {
+    const final = waiting<string>();
+    await service(false, 'task.context', '{"clear":true}', 'B', { plugin_task_context: () => final.promise });
+    await click('核对操作');
+    await click('允许一次');
+    expect(calls('plugin_task_context')).toHaveLength(1);
+    await act(async () => {
+      useConversationStore.setState({ activeConversationBySession: { one: 'A' } });
+      final.release('{"ack":true}');
+    });
+    expect(calls('plugin_service_reply')).toEqual([reply(null)]);
+  });
 });
 
 describe('主动服务的宿主目标', () => {

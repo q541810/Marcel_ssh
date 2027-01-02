@@ -3,6 +3,17 @@ import { subscribeTauriEvent, waitForTauriSubscription } from './tauriEvent';
 
 /** 只允许发起申请；实际授权由宿主按插件修订、账号、来源和方法管理。 */
 export const NETWORK_REQUEST = 'network.request';
+export const CREDENTIALS_LOCAL = 'credentials.local';
+export const NETWORK_RESPONSE_HEADERS = 'network.responseHeaders';
+
+/** 资源声明与申请权限一一对应；声明顺序不影响校验。 */
+export const resourcePermissions = [
+  ['network', NETWORK_REQUEST],
+  ['credentials', CREDENTIALS_LOCAL],
+  ['responseHeaders', NETWORK_RESPONSE_HEADERS],
+] as const;
+export type PluginResource = (typeof resourcePermissions)[number][0];
+
 const changed = 'plugin-resource-changed';
 
 interface NetworkTarget {

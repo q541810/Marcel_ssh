@@ -1,5 +1,5 @@
 import { useSessionStore } from './sessionStore';
-import { useConversationStore } from './conversationStore';
+import { useConversationStore, type ConversationSelectionGuard } from './conversationStore';
 import { useFileNavStore } from './fileNavStore';
 import { getErrorMessage } from '@/lib/errors';
 import { useTaskStore, finalizeTaskLocally } from './taskStore';
@@ -161,7 +161,7 @@ class SessionConversationBindingManager {
   public async selectOrJumpToConversation(
     conversationId: string,
     currentSessionId: string | null,
-    stillCurrent?: () => boolean,
+    stillCurrent?: ConversationSelectionGuard,
   ): Promise<{ switchedSession: boolean; targetSessionId: string | null } | null> {
     const convStore = useConversationStore.getState();
     // 可取消的历史预览等加载完再切标签，取消时不能留下提前写入的绑定。

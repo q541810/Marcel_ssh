@@ -5,7 +5,7 @@ import {
   type ExchangeDeclaration, type EventDispatch,
 } from '@/lib/pluginExchange';
 import { CATALOG_PUBLISH } from '@/lib/pluginCatalog';
-import { NETWORK_REQUEST } from '@/lib/pluginResources';
+import { CREDENTIALS_LOCAL, NETWORK_REQUEST, NETWORK_RESPONSE_HEADERS } from '@/lib/pluginResources';
 import { routeCanSend, routeMayWrite } from '@/lib/pluginNetwork';
 import { serviceLabels, type ServiceOperation } from '@/lib/pluginServices';
 import { filterServiceGrants, serviceGrants } from '@/lib/pluginServiceGrants';
@@ -19,6 +19,7 @@ import {
   automationLabels,
   automationPermission,
   CODE_EXECUTE,
+  ENGINE_TOOL_RESULTS,
   engineTextAccess,
   FILES_READ,
   FILES_SHARE,
@@ -35,10 +36,11 @@ import {
   profileHookLabels,
   providerLabels,
   providerPermission,
+  requestedOperation,
   routePermission,
-  servicePermission,
   STORAGE_LOCAL,
   supportsPluginFiles,
+  supportsPluginGrant,
   supportsPluginResource,
   toolProviderLabels,
   toolPermission,
@@ -118,6 +120,11 @@ export function HookLabel({ event }: { event: HookEvent }) {
 }
 
 const serviceAccess: Record<ServiceOperation, string> = {
+  'objects.current': '插件会收到当前主对话、连接和进行中任务的引用，不包含对话正文。',
+  'objects.list': '插件会收到所选连接下可用主对话的标题和引用。标题可能含有敏感信息。',
+  'objects.open': '在所选连接中切换到指定的主对话。你需要逐次核对目标对话。',
+  'objects.create': '在所选连接中新建主对话，并将引用交给插件。',
+  'task.context': '仅限已连接的远程终端。可为所选主对话设置或清除工作目录和附加文字。新值只影响当前会话中同一连接上的后续任务，不改变正在运行的任务所用的目录或文字。替换或清除后，使用旧设置的任务会在下次复核时停止。',
   'chat.create': '在选定的主机下新建空白对话。',
   'chat.send': '向对话提交插件提供的消息，可能触发模型或工具调用并产生费用。',
   'model.list': '插件会收到所选对话可用的模型列表。',
@@ -216,15 +223,32 @@ function permissionInfo(manifest: PluginManifest, id: string) {
       ),
     };
   }
+  if (id === CREDENTIALS_LOCAL && supportsPluginResource(manifest, id)) return {
+    label: '管理插件的本机凭据',
+    detail: (
+      <p className="text-meta text-fg-secondary">
+        插件可在本机保存、读取和删除自己的凭据。另行授权并选用账号后，也可管理该账号下的凭据。插件能读取明文并发给已授权的服务，但不能读取应用的模型密钥或登录令牌。
+      </p>
+    ),
+  };
+  if (id === NETWORK_RESPONSE_HEADERS && supportsPluginResource(manifest, id)) return {
+    label: '读取指定的网络响应头',
+    detail: (
+      <p className="text-meta text-fg-secondary">
+        插件可按名称读取按需请求的响应头，可能包含 Set-Cookie 等敏感信息。仍需另行允许「申请按需联网」并确认访问目标。
+      </p>
+    ),
+  };
   const engine = engineTextAccess.get(id);
   if (engine) {
     const { required, optional } = manifest.permissions;
-    if (!hasTaskEngine(manifest, required.includes(id) ? required : [...required, ...optional])) return null;
+    if (!supportsPluginGrant(manifest, id, required.includes(id) ? required : [...required, ...optional])) return null;
     return {
       label: '任务引擎 · ' + engine[0],
       detail: (
         <p className="text-meta text-fg-secondary">
           {engine[1]}仅交给当前组合选用的本插件。正文可能含敏感信息，插件可将其转交给已授权的服务。
+          {id === ENGINE_TOOL_RESULTS && <bdi className="block select-text font-mono">{services.engineTools?.join('、')}</bdi>}
         </p>
       ),
     };
@@ -245,14 +269,13 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     label: '向处理插件分享工具文字',
     detail: (
       <p className="text-meta text-fg-secondary">
-        本插件可向组合中获准加工该工具输出的插件提供公开文字。其他插件申请调用此工具时，分享文字需另行确认。
+        本插件可向组合中获准加工该工具输出的插件或获准接收该工具结果的任务引擎提供公开文字。其他插件申请调用此工具时，分享文字需另行确认。
         接收方可能保存或转发这些文字。
       </p>
     ),
   };
   if (id.startsWith('invoke:')) {
-    const operation = services.hostOperations?.find((item): item is ServiceOperation =>
-      servicePermission(item) === id && Object.prototype.hasOwnProperty.call(serviceLabels, item));
+    const operation = requestedOperation(manifest, id);
     if (!operation) return null;
     return {
       label: `主动申请 · ${serviceLabels[operation]}`,
@@ -382,6 +405,8 @@ function permissionInfo(manifest: PluginManifest, id: string) {
     detail: (
       <p className="text-meta text-fg-secondary">
         {hooks[hook.event][1]}
+        {hook.event === 'agentEngine' && services.independentEngine &&
+          '这是独立任务引擎。选用包含它的对话组合后，主任务只由插件处理，无需配置应用模型，也不会自动回退到模型。'}
         {hook.event === 'toolOutput' && <bdi className="select-text font-mono">{services.outputTools?.join('、')}</bdi>}
       </p>
     ),
@@ -494,6 +519,8 @@ export function PluginPermissions({
         <p className="text-meta text-fg-secondary">
           允许「主动申请」后，插件无需等你点击界面按钮就能提出请求。每次仍需你核对目标并确认。
           这与按钮的「应用操作」权限分开。插件收到的结果可能被保存或转发。
+          {manifest.services.hostOperations.some((op) => op.startsWith('objects.')) &&
+            '对象引用 {kind,id} 仅用于标识对象，不代表访问授权。'}
         </p>
       )}
       {!catalogOnly && [...services.values()].some(({ kind }) => kind === 'call') && (

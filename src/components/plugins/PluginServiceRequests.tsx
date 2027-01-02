@@ -8,11 +8,13 @@ import type { PluginArtifact } from '@/lib/pluginArtifacts';
 import type { PluginHost } from '@/lib/pluginHost';
 import operations from '@/lib/pluginServiceOperations.json';
 import {
-  isWebService, prepareWebService, requestServicePermit, serviceEntryPrefix, serviceLabels, serviceModelBudget, watchServiceRequests,
+  isConversationService, isWebService, needsBoundConversation, prepareWebService, requestServicePermit,
+  serviceEntryPrefix, serviceLabels, serviceModelBudget, watchServiceRequests,
   type ServiceRequest,
 } from '@/lib/pluginServices';
 import type { UiRegistration } from '@/lib/pluginUi';
 import { usePluginServiceTargets, type PluginServiceTarget } from './pluginServiceTargets';
+import { prepareConversationService } from './pluginConversationService';
 import { hostPreview, HostPrompts, HostPromptVisible, PluginUiRuntime, type PromptApi } from './pluginUiRuntime';
 import { captureHostTarget, confirmHostTarget } from './usePluginHostAction';
 
@@ -21,13 +23,14 @@ const MobileSheet = import.meta.env.MARCEL_BUNDLED_PLATFORM === 'desktop'
 const ArtifactCard = lazy(() => import('@/components/agent/PluginArtifacts').then((m) => ({ default: m.PluginArtifactCard })));
 
 function unavailable(item: ServiceRequest) {
+  if (item.operation === 'task.context') return '请先在已连接的远程终端中打开主对话。';
   switch (operations[item.operation].target) {
     case 'terminal': return '请先打开已连接的终端。';
     case 'file':
       if (item.operation === 'files.download') return '请在文件管理器勾选要下载的文件。';
       if (item.operation === 'files.rename') return '请在文件管理器勾选要改名的一项。';
       return '请在文件管理器打开已连接的远程目录。';
-    default: return item.operation === 'chat.create' ? '请先选择主机。' : '请先打开可用的主对话。';
+    default: return needsBoundConversation(item.operation, item.conversationId) ? '请先打开可用的主对话。' : '请先选择主机。';
   }
 }
 
@@ -59,7 +62,7 @@ function matches(targets: readonly PluginServiceTarget[], selected: PluginServic
 /** 同一份原生确认与命令审批，主动请求另用一次性票据。插件不能指定宿主、地址或会话。 */
 async function review(
   item: ServiceRequest, prompts: PromptApi, attempt: Attempt, available: () => readonly PluginServiceTarget[],
-  deliver: (files: PluginArtifact[]) => void, cancel: () => void,
+  deliver: (files: PluginArtifact[]) => void, cancel: () => void, mobile: boolean,
 ) {
   const { operation, input } = item;
   const { signal } = attempt.controller;
@@ -81,14 +84,23 @@ async function review(
   if (!selected || signal.aborted || !matches(available(), selected)) return null;
   attempt.target = selected;
   const { host, conversationId, connectionId } = selected;
+  let afterChange: (() => void) | undefined;
   function checkActive() {
-    if (signal.aborted || !matches(available(), selected)) {
+    if (signal.aborted || (attempt.target && !matches(available(), selected))) {
       throw new DOMException('操作目标已失效，请重新发起请求。', 'AbortError');
     }
+    afterChange?.();
+  }
+  // 仅在已改名或即将同步提交绑定时放开旧目标。停止等待、撤权及新绑定仍须复核。
+  function replaceTarget(check?: () => void) {
+    checkActive();
+    host.signal?.removeEventListener('abort', cancel);
+    attempt.target = undefined;
+    afterChange = check;
   }
   host.signal?.addEventListener('abort', cancel, { once: true });
   try {
-    const normal = operation === 'chat.create' || isWebService(operation)
+    const normal = operation === 'chat.create' || isWebService(operation) || isConversationService(operation)
       ? undefined : captureHostTarget(host, operation, input);
     const scope = host.scopeId || host.key;
     const permit = await requestServicePermit(item.ticket, scope);
@@ -105,7 +117,12 @@ async function review(
     }
     normal?.guard?.();
     let prepared: Awaited<ReturnType<NonNullable<PluginHost['prepare']>>>;
-    if (isWebService(operation)) {
+    let preview = normal?.preview ?? input;
+    if (isConversationService(operation)) {
+      const service = await prepareConversationService(operation, input, selected, { permit, mobile, checkActive, replaceTarget });
+      prepared = service;
+      preview = service.preview;
+    } else if (isWebService(operation)) {
       if (!conversationId || !connectionId) throw new Error('请先选择可用的主对话。');
       prepared = await prepareWebService({
         id: item.pluginId, revision: item.revision, entry: entry.contribution.id, operation,
@@ -124,7 +141,7 @@ async function review(
     checkActive();
     if (authorized !== true) {
       const answer = await confirmHostTarget(prompts, {
-        entry, operation, input: normal?.preview ?? input, target: normal?.target || selected.label,
+        entry, operation, input: preview, target: normal?.target || selected.label,
         modelBudget: !!selection,
       }, signal, prepared);
       if (answer === undefined) return null;
@@ -136,15 +153,10 @@ async function review(
       }
     }
     await verify();
-    const onRenamed = operation === 'files.rename' ? () => {
-      checkActive();
-      host.signal?.removeEventListener('abort', cancel);
-      attempt.target = undefined;
-    } : undefined;
+    const onRenamed = operation === 'files.rename' ? () => replaceTarget() : undefined;
     attempt.submitted = true;
     const result = await perform({ input, signal, entry, verify, permit, onRenamed });
-    if (onRenamed && !attempt.target) await checkPluginUiHost(entry, operation, { permit, scope });
-    else await authorize();
+    await authorize();
     return result;
   } finally {
     host.signal?.removeEventListener('abort', cancel);
@@ -158,6 +170,7 @@ function ServiceReview({ item, count, reply, deliver }: {
   deliver: (files: PluginArtifact[]) => void;
 }) {
   const prompts = useContext(HostPrompts);
+  const { mobile } = useContext(PluginUiRuntime);
   const targets = usePluginServiceTargets(item.operation, item.conversationId);
   const live = useRef(targets);
   const active = useRef<Attempt | null>(null);
@@ -199,7 +212,7 @@ function ServiceReview({ item, count, reply, deliver }: {
     active.current = attempt;
     setWorking(true);
     try {
-      const result = await review(item, prompts, attempt, () => live.current, deliver, cancel);
+      const result = await review(item, prompts, attempt, () => live.current, deliver, cancel, mobile);
       if (active.current === attempt) reply(result);
     } catch (error) {
       if (active.current !== attempt) return;

@@ -185,6 +185,132 @@ describe.each([false, true])('换包前复核（手机 %s）', (mobile) => {
   });
 });
 
+describe.each([false, true])('2.16 授权与兼容（手机 %s）', (mobile) => {
+  const network = 'network.request';
+  const credentials = 'credentials.local';
+  const headers = 'network.responseHeaders';
+  const engine = 'hook:agentEngine';
+  const results = 'engine.toolResults';
+  const parent = '对话组合 · 接管任务流程';
+  const receive = '任务引擎 · 接收指定工具的公开结果';
+  const reserved = [credentials, headers, results, 'invoke:objects.current', 'invoke:objects.list',
+    'invoke:objects.open', 'invoke:objects.create', 'invoke:task.context'];
+
+  beforeEach(() => {
+    manifest.api = '^2.16';
+    manifest.actions = [{ id: 'echo', name: '测试', op: 1 }];
+    plugin.grants = [];
+    plugin.services = { settings: {}, accounts: [], activeAccount: null, hasData: false };
+  });
+
+  it('响应头、凭据和联网逐项获准，不把访问目标或账号授权合并进去', async () => {
+    manifest.services!.resources = ['responseHeaders', 'credentials', 'network'];
+    manifest.permissions.optional = [headers, credentials, network];
+    await render(mobile);
+    const allow = grant('申请按需联网')!;
+    const read = grant('读取指定的网络响应头')!;
+    const store = grant('管理插件的本机凭据')!;
+    for (const toggle of [read, store, allow]) expect(toggle.getAttribute('aria-checked')).toBe('false');
+    for (const hint of ['按名称读取', 'Set-Cookie', '另行授权并选用账号', '明文', '不能读取应用的模型密钥']) {
+      expect(text()).toContain(hint);
+    }
+    await act(async () => allow.click());
+    expect(read.getAttribute('aria-checked')).toBe('false');
+    await act(async () => read.click());
+    expect(store.getAttribute('aria-checked')).toBe('false');
+    await act(async () => store.click());
+    expect(ipc).not.toHaveBeenCalled();
+    await act(async () => install().click());
+    expect(ipc).toHaveBeenCalledWith('plugin_install', expect.objectContaining({ grants: [network, headers, credentials] }));
+  });
+
+  it('可单独授予凭据，不触发联网申请', async () => {
+    manifest.services!.resources = ['credentials'];
+    manifest.permissions = { required: [credentials], optional: [headers, network] };
+    await render(mobile);
+    expect(text()).toContain('管理插件的本机凭据');
+    expect(text()).not.toContain('申请按需联网');
+    expect(text()).not.toContain('读取指定的网络响应头');
+    expect(install().disabled).toBe(false);
+    await act(async () => install().click());
+    expect(ipc).toHaveBeenCalledWith('plugin_install', expect.objectContaining({ grants: [credentials] }));
+  });
+
+  it('独立引擎任务无需模型，接收指定公开结果需提供方同意，关闭引擎时同步撤销结果授权', async () => {
+    manifest.services!.hooks = [{ event: 'agentEngine', op: 2 }];
+    manifest.services!.independentEngine = true;
+    manifest.services!.engineTools = ['plugin:demo.reader:read', 'job_list'];
+    manifest.permissions.optional = [results, engine];
+    await render(mobile);
+    for (const hint of ['无需配置应用模型', '不会自动回退到模型', '提供方也须允许分享', 'plugin:demo.reader:read、job_list']) {
+      expect(text()).toContain(hint);
+    }
+    const takeOver = grant(parent)!;
+    const receiveResult = grant(receive)!;
+    expect(receiveResult.disabled).toBe(true);
+    expect(takeOver.getAttribute('aria-checked')).toBe('false');
+    await act(async () => takeOver.click());
+    expect(receiveResult.getAttribute('aria-checked')).toBe('false');
+    await act(async () => receiveResult.click());
+    expect(receiveResult.getAttribute('aria-checked')).toBe('true');
+    await act(async () => takeOver.click());
+    expect(receiveResult.disabled).toBe(true);
+    expect(receiveResult.getAttribute('aria-checked')).toBe('false');
+    await act(async () => takeOver.click());
+    await act(async () => receiveResult.click());
+    await act(async () => install().click());
+    expect(ipc).toHaveBeenCalledWith('plugin_install', expect.objectContaining({ grants: [engine, results] }));
+  });
+
+  it('必需工具结果不能依赖可选引擎，手动选择也不能绕过', async () => {
+    manifest.services!.hooks = [{ event: 'agentEngine', op: 2 }];
+    manifest.services!.engineTools = ['job_list'];
+    manifest.permissions = { required: [results], optional: [engine] };
+    await render(mobile);
+    expect(text()).toContain('未将「接管任务流程」列为必需权限');
+    await act(async () => grant(parent)!.click());
+    expect(install().disabled).toBe(true);
+    expect(ipc).not.toHaveBeenCalled();
+  });
+
+  it('旧包已授权引擎和联网，管理时仍会移除没有声明的保留项', async () => {
+    manifest.api = '^2.14';
+    manifest.services!.resources = ['network'];
+    manifest.services!.hooks = [{ event: 'agentEngine', op: 2 }];
+    manifest.permissions = { required: [engine, network], optional: reserved };
+    plugin.grants = [engine, network, ...reserved];
+    await render(mobile, [plugin], { kind: 'manage', plugin });
+    expect(text()).not.toMatch(/独立任务引擎|接收指定工具的公开结果|管理插件的本机凭据|读取指定的网络响应头/);
+    expect(document.querySelectorAll('[role=dialog] [role=switch]')).toHaveLength(0);
+    const save = [...document.querySelectorAll('button')].find((node) => node.textContent === '保存权限')!;
+    await act(async () => save.click());
+    expect(ipc).toHaveBeenCalledWith('plugin_change', expect.objectContaining({ change: 'permissions', grants: [engine, network] }));
+  });
+
+  it('回退旧包时不沿用新版授予的资源、工具结果或对话操作', async () => {
+    const hooks = [{ event: 'agentEngine' as const, op: 2 }];
+    plugin.previous = {
+      ...manifest, version: '0.9.0', api: '^2.14',
+      services: { routes: [], settings: [], hooks, resources: ['network'] },
+      permissions: { required: [engine, network], optional: reserved },
+    };
+    manifest.services = {
+      routes: [], settings: [], hooks, independentEngine: true, engineTools: ['job_list'],
+      resources: ['network', 'credentials', 'responseHeaders'], hostOperations: ['objects.open'],
+    };
+    manifest.permissions = { required: [engine, network], optional: [credentials, headers, results, 'invoke:objects.open'] };
+    plugin.grants = [...manifest.permissions.required, ...manifest.permissions.optional];
+    const button = (label: string) => [...document.querySelectorAll('button')].find((node) => node.textContent === label)!;
+    await render(mobile, [plugin], { kind: 'manage', plugin });
+    expect(grant(receive)?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => button('回退版本').click());
+    expect(grant(receive)).toBeNull();
+    expect(grant('管理插件的本机凭据')).toBeNull();
+    await act(async () => button('回退并启用').click());
+    expect(ipc).toHaveBeenCalledWith('plugin_change', expect.objectContaining({ change: 'rollback', grants: [engine, network] }));
+  });
+});
+
 describe.each([false, true])('2.14 安装前检查（手机 %s）', (mobile) => {
   it('执行外部代码是必需权限，联网要另行勾选，提交时不带任何目标授权', async () => {
     manifest.runtimeFeatures = ['js.external'];

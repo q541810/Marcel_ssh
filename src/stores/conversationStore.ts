@@ -38,6 +38,12 @@ import {
 import { attachStreamListener, cleanupTaskListeners } from './agentStreamManager';
 import { getStreamState, setStreamState } from './agentStreamHandlers';
 
+/** 需要核对授权的历史选择：消息加载后再刷新元数据，所有等待结束后才同步提交。 */
+export type ConversationSelectionGuard = (() => boolean) | {
+  validate: () => Promise<AgentConversation>;
+  beforeCommit: () => boolean;
+};
+
 export interface ConversationState {
   conversations: Record<string, AgentConversation>;
   messages: Record<string, AgentMessage[]>;
@@ -64,7 +70,7 @@ export interface ConversationState {
   switchConversation: (
     conversationId: string,
     sessionId?: string,
-    stillCurrent?: () => boolean,
+    stillCurrent?: ConversationSelectionGuard,
   ) => Promise<{ targetSessionId: string | null } | void>;
   loadConversation: (conversationId: string, sessionId?: string) => Promise<void>;
   /** 加载当前会话更早的归档历史消息并向前拼接入当前消息流 */
@@ -664,7 +670,7 @@ async function loadAndSelectConversation(
   conversationId: string,
   sessionId: string | undefined,
   intent: 'switch' | 'load',
-  stillCurrent?: () => boolean,
+  stillCurrent?: ConversationSelectionGuard,
 ): Promise<{ targetSessionId: string | null } | void> {
   const get = useConversationStore.getState;
   const preview = stillCurrent ? ++previewGeneration : undefined;
@@ -674,25 +680,29 @@ async function loadAndSelectConversation(
     || (preview !== undefined && preview !== previewGeneration);
   const before = get();
   const known = before.conversations[conversationId];
+  const guarded = typeof stillCurrent === 'object' ? stillCurrent : undefined;
   const running = conversationIsBusy(conversationId);
   const response = await Promise.all([
     running ? null : tauri.agentLoadActiveMessages(conversationId),
     running ? null : tauri.agentLoadPlansByConversation(conversationId),
     // 重启后从任务卡片跳转子对话时，输入区需要元数据才能显示「返回主对话」。
-    known ? null : tauri.agentGetConversation(conversationId).catch(() => null),
+    known || guarded ? null : tauri.agentGetConversation(conversationId).catch(() => null),
     intent === 'switch' && sessionId ? import('./sessionConversationBindingManager') : null,
   ]).catch((error) => {
     if (stillCurrent && superseded()) return null;
     throw error;
   });
   if (!response || superseded()) return;
-  const [activeRes, storedPlans, meta, bindings] = response;
+  const [activeRes, storedPlans, loadedMeta, bindings] = response;
+  const meta = guarded ? await guarded.validate() : loadedMeta;
+  if (guarded && (superseded() || meta?.id !== conversationId)) return;
   const current = get();
   if (known && !current.conversations[conversationId]) return;
   if (intent === 'load' && current.activeConversationId !== before.activeConversationId
     && current.activeConversationId !== conversationId) return;
   if (stillCurrent) {
-    if (!stillCurrent()) return;
+    const commit = typeof stillCurrent === 'function' ? stillCurrent : stillCurrent.beforeCommit;
+    if (!commit()) return;
     confirmSelection(sessionId);
   }
 

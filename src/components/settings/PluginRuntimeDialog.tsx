@@ -27,7 +27,7 @@ interface Props extends Pick<PluginControls, 'Sheet'> {
 function Capabilities({ report }: { report: PluginDiagnostics }) {
   const { catalog, compatible, issue } = report;
   const { limits, externalCode, modules, eventDispatch, around, resources } = catalog;
-  const network = resources?.network;
+  const { network, credentials, responseHeaders } = resources ?? {};
   return (
     <section aria-label="本机能力" className="space-y-1 text-meta text-fg-secondary">
       <p>
@@ -67,6 +67,19 @@ function Capabilities({ report }: { report: PluginDiagnostics }) {
               <p>按需联网 {network.step} · {network.permission} 只允许申请，首次访问每个来源和请求方法时另行确认。</p>
               <p>按需模型渠道 {network.modelRoute} · 必需权限 {network.modelRequires.join('、')}，不使用固定路由。</p>
             </>
+          )}
+          {responseHeaders && (
+            <p>
+              读取响应头 {responseHeaders.permission} · 须同时声明 {responseHeaders.requiresResource} 资源并授权 {responseHeaders.requires.join('、')}。
+              {responseHeaders.explicitNames && <>在 {responseHeaders.step} 步骤的 {responseHeaders.field} 中逐项指定头名。</>}
+              {!responseHeaders.modelRequest && '模型最终请求不支持。'}
+            </p>
+          )}
+          {credentials && (
+            <p>
+              自管凭据 credentials · {credentials.step} 步骤需授权 {credentials.permission}。
+              默认范围 {credentials.defaultScope}；使用 {credentials.accountScope} 范围还须选中账号并授权 {credentials.accountRequires.join('、')}。
+            </p>
           )}
           <p>权限类别 {catalog.permissions.join('、')}</p>
           <p>服务 {catalog.providers.join('、')}</p>

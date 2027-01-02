@@ -41,13 +41,16 @@ function selectedMessage(conversationId: string, id: string, role: 'user' | 'ass
   return text;
 }
 
-function progress(conversationId: string | null, sessionId: string) {
-  const { tasks, plans } = useTaskStore.getState();
-  const task = Object.values(tasks).find((item) =>
+export function currentPluginTask(conversationId: string | null, sessionId: string) {
+  return Object.values(useTaskStore.getState().tasks).find((item) =>
     item.conversationId === conversationId && item.sessionId === sessionId &&
     !item.parentTaskId && isTaskBusy(item.status),
   );
-  const items = task && plans[task.id]?.items;
+}
+
+function progress(conversationId: string | null, sessionId: string) {
+  const task = currentPluginTask(conversationId, sessionId);
+  const items = task && useTaskStore.getState().plans[task.id]?.items;
   return {
     task,
     status: task?.status ?? (conversationId && conversationIsCompacting(conversationId) ? 'compacting' : 'idle'),

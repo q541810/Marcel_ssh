@@ -15,6 +15,7 @@ import {
   canProvide,
   choosePlugin,
   grantedImporters,
+  hasTaskEngine,
   inspectPlugin,
   isModelPluginEnabled,
   listSettingsPlugins,
@@ -369,6 +370,8 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
                 <p className="mt-1 text-meta text-fg-secondary">
                   对话组合 · 已授权 {profileCount}/{profileHooks.length}
                   {!!profileCount && '，在对话模式菜单的「插件组合」中选用。'}
+                  {authorized && manifest.services?.independentEngine && hasTaskEngine(manifest, plugin.grants) &&
+                    '此独立任务引擎无需配置应用模型。'}
                 </p>
               )}
               {!!requests?.length && (
@@ -546,6 +549,7 @@ export function PluginSection({ desktop = false, active = true, keepAlive = fals
               'Agent 工具', '服务提供方', '替换内置工具', '全部恢复默认', '生图', '自动运行', 'Hooks', '插件协作', '插件依赖', '订阅事件', '应用操作',
               '插件组合', ...Object.values(profileHookLabels), '扩展点', '本机自动化', '定时任务', '查询额度',
               '申请调用工具', '共享状态', '插件状态', '申请联网', '联网授权', '撤销联网授权',
+              '本机凭据', '响应头', '独立任务引擎', '工具结果', '主动申请', '任务上下文', '工作目录',
               '长任务', '任务与诊断', '运行诊断', '运行记录', '峰值内存', '本机能力', '热重载', 'JavaScript',
               '动态能力', '刷新能力', '清除动态能力', '查看待确认更新', '兼容导入', '转换插件', ...Object.values(providerLabels)]}
             density="compact"

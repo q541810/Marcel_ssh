@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { parseAppError } from './errors';
-import { NETWORK_REQUEST } from './pluginResources';
+import { NETWORK_REQUEST, resourcePermissions, type PluginResource } from './pluginResources';
+import serviceOperations from './pluginServiceOperations.json';
 import { subscribeTauriEvent, waitForTauriSubscription } from './tauriEvent';
 import { withForegroundKeepAlive } from './mobileBridge';
 import { isDialogCancelled } from './sftp-helpers';
@@ -236,8 +237,7 @@ export interface Services extends ExchangeServices {
   catalog?: { op: number; models?: boolean; live?: boolean } | null;
   migration?: { from: string; op: number; keys: string[]; settings: string[] } | null;
   modelProviders?: NamedModelProvider[];
-  /** 资源只允许提出申请，不是已授权的服务地址。 */
-  resources?: 'network'[];
+  resources?: PluginResource[];
   automations?: AutomationSpec[];
   jobs?: JobSpec[];
   routes: ServiceRoute[];
@@ -245,6 +245,9 @@ export interface Services extends ExchangeServices {
   tools?: PluginTool[];
   providers?: ServiceProvider[];
   hooks?: HookSpec[];
+  /** 只在对话组合实际启用本插件的 agentEngine 时生效。 */
+  independentEngine?: boolean;
+  engineTools?: string[];
   hostOperations?: string[];
   callTools?: string[];
   chainTools?: string[];
@@ -367,9 +370,11 @@ export const toolPermission = (tool: PluginTool) => `tool:${tool.id}`;
 export const providerPermission = (kind: ProviderKind) => `provider:${kind}`;
 export const hookPermission = (hook: Pick<HookSpec, 'event'>) => `hook:${hook.event}`;
 export const AGENT_ENGINE_PERMISSION = hookPermission({ event: 'agentEngine' });
+export const ENGINE_TOOL_RESULTS = 'engine.toolResults';
 export const engineTextAccess = new Map<string, [string, string]>([
   ['engine.userText', ['读取本轮用户正文', '决定下一步时，可读取本轮最近接收的用户输入或插话，包括其他插件改写后的文字。']],
   ['engine.replyText', ['读取最终回复正文', '模型答复后，可读取本次最终可见的回复正文。']],
+  [ENGINE_TOOL_RESULTS, ['接收指定工具的公开结果', '仅限本引擎提议并经你确认调用的下列工具。提供方也须允许分享，才会交出公开文字。']],
 ]);
 
 /** 旧包中同名的预留权限不构成引擎声明。 */
@@ -394,14 +399,26 @@ export function grantedImporters(plugin: InstalledPlugin) {
     plugin.grants.includes(importerPermission(format))) ?? [];
 }
 
-/** 旧包预留的同名可选权限不代表已经声明外部代码或按需联网。 */
+function resourceListIssue(resources: PluginResource[]) {
+  if (new Set(resources).size !== resources.length ||
+      resources.some((name) => !resourcePermissions.some(([known]) => name === known))) {
+    return 'services.resources 只能逐项声明支持的资源，不能重复。';
+  }
+  if (resources.includes('responseHeaders') && !resources.includes('network')) {
+    return '读取指定响应头须同时声明 responseHeaders 和 network 资源。';
+  }
+  return null;
+}
+
+/** 旧包预留的同名可选权限不代表已经声明外部代码或资源。 */
 export function supportsPluginResource(manifest: PluginManifest, permission: string) {
   if (permission === CODE_EXECUTE) {
     return !!manifest.services && manifest.runtime === 'javascript' && !!manifest.runtimeFeatures?.includes('js.external') &&
       manifest.permissions.required.includes(CODE_EXECUTE);
   }
-  const resources = manifest.services?.resources;
-  return permission === NETWORK_REQUEST && resources?.length === 1 && resources[0] === 'network';
+  const resources = manifest.services?.resources ?? [];
+  return !resourceListIssue(resources) &&
+    resourcePermissions.some(([name, key]) => key === permission && resources.includes(name));
 }
 
 export function pluginResourceIssue(manifest: PluginManifest) {
@@ -410,14 +427,79 @@ export function pluginResourceIssue(manifest: PluginManifest) {
       !supportsPluginResource(manifest, CODE_EXECUTE)) {
     return '运行外部代码须声明 JavaScript 服务、js.external 和必需权限 code.execute。';
   }
-  const network = supportsPluginResource(manifest, NETWORK_REQUEST);
+  const resources = manifest.services?.resources ?? [];
+  const issue = resourceListIssue(resources);
+  if (issue) return issue;
+  const network = resources.includes('network');
   if (manifest.services?.modelProviders?.some(({ route }) => route === MODEL_NETWORK_ROUTE) &&
       (!network || !required.includes(NETWORK_REQUEST) || !required.includes(MODEL_PROVIDER_PERMISSION))) {
     return '按需模型渠道须声明 network 资源和必需权限 model.provider、network.request。';
   }
-  if ((required.includes(NETWORK_REQUEST) || manifest.services?.resources?.length) &&
-      (!network || !(required.includes(NETWORK_REQUEST) || optional.includes(NETWORK_REQUEST)))) {
-    return '按需联网须同时声明 network 资源和 network.request 权限。';
+  for (const [name, key] of resourcePermissions) {
+    const declared = resources.includes(name);
+    if (declared ? !required.includes(key) && !optional.includes(key) : required.includes(key)) {
+      return `须同时声明 ${name} 资源和 ${key} 权限。`;
+    }
+  }
+  return null;
+}
+
+/** 引擎可声明注册名或稳定的插件工具名，不等于获得相应工具的调用权限。 */
+function validEngineTools(tools: string[]) {
+  const identifier = /^[a-z](?:[a-z0-9._-]*[a-z0-9])?$/;
+  return tools.length > 0 && new Set(tools).size === tools.length && tools.every((name) => {
+    if (typeof name !== 'string') return false;
+    if (/^[a-zA-Z0-9_.-]+$/.test(name)) return true;
+    const [prefix, plugin, tool, extra] = name.split(':');
+    return prefix === 'plugin' && !!plugin && !!tool && extra === undefined &&
+      identifier.test(plugin) && identifier.test(tool);
+  });
+}
+
+export function requestedOperation(manifest: PluginManifest, id: string) {
+  return manifest.services?.hostOperations?.find((name): name is keyof typeof serviceOperations =>
+    servicePermission(name) === id && Object.prototype.hasOwnProperty.call(serviceOperations, name));
+}
+
+/** 安装、管理、回退都从清单复核候选授权，不能把预留权限或旧授权当作声明。 */
+export function supportsPluginGrant(manifest: PluginManifest, id: string, grants: string[]) {
+  const { required, optional } = manifest.permissions;
+  if (!required.includes(id) && !optional.includes(id)) return false;
+  if (id === CODE_EXECUTE || resourcePermissions.some(([, key]) => key === id)) {
+    return supportsPluginResource(manifest, id);
+  }
+  if (id === AGENT_ENGINE_PERMISSION || engineTextAccess.has(id)) {
+    return hasTaskEngine(manifest, grants) &&
+      (id !== ENGINE_TOOL_RESULTS || validEngineTools(manifest.services?.engineTools ?? []));
+  }
+  // invoke:tool.* 由工具申请目录和 filterServiceGrants 独立复核。
+  if (id.startsWith('invoke:') && !id.startsWith('invoke:tool.')) return !!requestedOperation(manifest, id);
+  return true;
+}
+
+export function pluginPermissionIssue(manifest: PluginManifest) {
+  const resourceIssue = pluginResourceIssue(manifest);
+  if (resourceIssue) return resourceIssue;
+  const { required, optional } = manifest.permissions;
+  const declared = [...required, ...optional];
+  const { independentEngine, engineTools = [], hostOperations = [] } = manifest.services ?? {};
+  if ((independentEngine || engineTools.length) && !hasTaskEngine(manifest, declared)) {
+    return '独立任务引擎和工具结果须声明 agentEngine 及「接管任务流程」权限。';
+  }
+  if ((engineTools.length || required.includes(ENGINE_TOOL_RESULTS)) &&
+      (!validEngineTools(engineTools) || !declared.includes(ENGINE_TOOL_RESULTS))) {
+    return '须在 engineTools 中逐项指定不同的工具并声明 engine.toolResults 权限，不能使用通配符。';
+  }
+  if (required.some((id) => engineTextAccess.has(id)) && !hasTaskEngine(manifest, required)) {
+    return '此版本要求任务引擎读取正文或工具结果，却未将「接管任务流程」列为必需权限。请选择兼容的插件版本。';
+  }
+  if (required.includes(AGENT_ENGINE_PERMISSION) && !hasTaskEngine(manifest, required)) {
+    return '「接管任务流程」须声明 agentEngine。';
+  }
+  if (new Set(hostOperations).size !== hostOperations.length ||
+      hostOperations.some((op) => !Object.prototype.hasOwnProperty.call(serviceOperations, op) || !declared.includes(servicePermission(op))) ||
+      required.some((id) => id.startsWith('invoke:') && !supportsPluginGrant(manifest, id, required))) {
+    return '主动申请须逐项声明不重复的 hostOperations 和对应的 invoke: 权限。';
   }
   return null;
 }

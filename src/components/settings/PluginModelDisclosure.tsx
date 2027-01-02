@@ -1,18 +1,21 @@
 import {
   activePluginAccount,
   CODE_EXECUTE,
+  ENGINE_TOOL_RESULTS,
   FILES_READ,
   FILES_SHARE,
   FILES_WRITE,
   grantedRoutes,
+  hasTaskEngine,
   STORAGE_LOCAL,
+  supportsPluginGrant,
   type InstalledPlugin,
   type PluginManifest,
   type ServiceRoute,
 } from '@/lib/localPlugins';
 import { exchangeAccess, hasExchange } from '@/lib/pluginExchange';
 import { grantedServices } from '@/lib/pluginServiceGrants';
-import { NETWORK_REQUEST } from '@/lib/pluginResources';
+import { CREDENTIALS_LOCAL, NETWORK_REQUEST, NETWORK_RESPONSE_HEADERS } from '@/lib/pluginResources';
 import { modelProviderTarget, type ModelTarget } from '@/lib/useModelPlugins';
 import { PluginQueryDisclosure } from '@/components/plugins/PluginQueryDisclosure';
 
@@ -176,6 +179,7 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId, tools
 }) {
   const { manifest, grants } = plugin;
   if (!manifest.services) return null;
+  const granted = (id: string) => grants.includes(id) && supportsPluginGrant(manifest, id, grants);
   const routes = grantedRoutes(manifest, grants).filter(({ id }) => id !== modelRouteId);
   const account = activePluginAccount(plugin);
   const exchange = hasExchange(manifest.services);
@@ -198,8 +202,19 @@ export function PluginAccessSummary({ plugin, model = false, modelRouteId, tools
         </>
       )}
       {grants.includes(CODE_EXECUTE) && <p>插件可以执行外部代码，并向它提供本插件获准的能力。</p>}
-      {grants.includes(NETWORK_REQUEST) && (
-        <p>插件可申请访问其他网址。获准后，插件可把输入和设置发往该来源下的任意路径。</p>
+      {granted(NETWORK_REQUEST) && (
+        <p>插件可申请访问其他网址。获准后，插件可把输入和设置发往该来源下的任意路径。
+          {granted(NETWORK_RESPONSE_HEADERS) && '还可按名称读取响应头，包括可能含有凭据的 Set-Cookie。'}
+        </p>
+      )}
+      {granted(CREDENTIALS_LOCAL) && <p>插件可在本机读写和删除自己的凭据。另行授权并选用账号后，也可管理该账号下的凭据。</p>}
+      {tools && manifest.services.independentEngine && hasTaskEngine(manifest, grants) && (
+        <p>在对话组合中启用此独立任务引擎后，主任务只由插件处理，无需配置应用模型。</p>
+      )}
+      {tools && granted(ENGINE_TOOL_RESULTS) && (
+        <p>任务引擎可接收以下工具经提供方允许分享的公开文字：
+          <bdi className="select-text font-mono wrap-anywhere">{manifest.services.engineTools?.join('、')}</bdi>
+        </p>
       )}
       {grants.includes(STORAGE_LOCAL) && <p>插件可在本机保存和读取数据。</p>}
       {stores.map(([id, item]) => <p key={id}><bdi>{item.label}</bdi>。{item.detail}</p>)}

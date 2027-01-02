@@ -176,6 +176,22 @@ describe.each([false, true])('运行中提出的动态能力（手机 %s）', (m
     expect(button('清除动态能力')?.disabled).toBe(false);
   });
 
+  it('旧包的预留权限不会随动态工具更新提交', async () => {
+    const reserved = ['credentials.local', 'network.responseHeaders', 'engine.toolResults', 'invoke:objects.open'];
+    plugin.manifest.permissions.optional = reserved;
+    candidate.manifest.permissions.optional = [...reserved, ...candidate.dynamicPermissions];
+    // 静态预留项只存在于可选清单；宿主预览仅带回已校验的静态授权。
+    expect(candidate.grants).toEqual(['catalog.publish', 'model.provider', 'network.request']);
+    await render(mobile);
+    await click('查看待确认更新');
+    expect(document.querySelectorAll('[role=dialog] [role=switch]')).toHaveLength(3);
+    await act(async () => option('Agent 工具').click());
+    const grants = [...plugin.grants, 'tool:find'];
+    apply.mockResolvedValueOnce({ ...plugin, grants, manifest: candidate.manifest, revision: 'two' });
+    await click('确认更新');
+    expect(commands('plugin_catalog_apply')).toEqual([['plugin_catalog_apply', expect.objectContaining({ grants })]]);
+  });
+
   it('订阅失败仍读取快照，重连补读并继续接收撤回，卸载取消重试', async () => {
     vi.useFakeTimers();
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
